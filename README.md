@@ -601,3 +601,7 @@ Playerbots HEAD: 037c01418b5d01506917a3db9b44fd56ac5f965c
 ```
 
 `mod-playerbots` remains strictly read-only. The next work resumes the remaining automatic chat-path audit/cleanup; the external Beast Master module migration stays deferred until the very end of the main cleanup.
+
+### Optional party gathering alerts
+
+Enable MultiBotBridge.GatheringAlerts.Enable in the module configuration and reload config. The module observes locally controlled, non-random party bots with Herbalism or Mining. It checks cached nearby game objects every two seconds by default, checks the node's gathering profession, required skill and mining tools without requiring immediate interaction height or direct line of sight, and whispers a name, distance, direction and zone coordinates to the controlling player. It does not move or gather. At most one new node is reported per scan, prioritising the nearest eligible unreported node. Different nodes can be reported on consecutive scans; the same object is remembered until it has been absent for five minutes by default, even if multiple bots spot it. The bounded history remembers up to 256 nodes per player and evicts the oldest report when full. The initial feature is disabled by default.
