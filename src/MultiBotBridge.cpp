@@ -2899,7 +2899,7 @@ std::string CastProfessionRecipeTarget(Player* bot, uint32 spellId, Item* target
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -2991,7 +2991,7 @@ std::string CastProfessionRecipe(Player* bot, uint32 spellId)
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -8872,7 +8872,7 @@ void RunInventoryItemUseCommand(
                                 {
                                     ObjectGuid const sourceGuid = sourceItem->GetGUID();
                                     uint32 const beforeCount = sourceItem->GetCount();
-                                    bool const hadCooldown = bot->HasSpellCooldown(spellId);
+                                    bool const hadCooldown = bot->GetSpellHistory()->HasCooldown(spellId);
 
                                     uint32 const targetMask =
                                         (spellInfo->Targets & TARGET_FLAG_UNIT) ? TARGET_FLAG_UNIT : TARGET_FLAG_NONE;
@@ -8887,7 +8887,7 @@ void RunInventoryItemUseCommand(
 
                                     Item* const sourceAfter = bot->GetItemByGuid(sourceGuid);
                                     bool const consumed = !sourceAfter || sourceAfter->GetCount() < beforeCount;
-                                    bool const cooldownStarted = !hadCooldown && bot->HasSpellCooldown(spellId);
+                                    bool const cooldownStarted = !hadCooldown && bot->GetSpellHistory()->HasCooldown(spellId);
                                     bool const castStarted = bot->IsNonMeleeSpellCast(false);
                                     used = consumed || cooldownStarted || castStarted;
                                     reason = used ? "OK" : "CAST_FAILED";
@@ -9562,7 +9562,7 @@ std::string ValidateEnchantTradeContext(Player* requester, Player* bot, uint32 s
         return "IN_FLIGHT";
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId))
         return "NOT_READY";
     if (!bot->IsStandState())
     {
@@ -15985,7 +15985,7 @@ bool ApplySpellbookCast(
         return false;
     }
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId))
     {
         reason = "NOT_READY";
         return false;
