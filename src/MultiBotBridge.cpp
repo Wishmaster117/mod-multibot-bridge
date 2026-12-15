@@ -33,6 +33,7 @@
 #include "RandomPlayerbotMgr.h"
 #include "ReputationMgr.h"
 #include "AttackAction.h"
+#include "Engine.h"
 #include "AiObjectContext.h"
 #include "AiFactory.h"
 #include "Event.h"
@@ -13058,10 +13059,49 @@ class BridgeAttackAction final : public AttackAction
 public:
     explicit BridgeAttackAction(PlayerbotAI* botAI) : AttackAction(botAI, "bridge attack") {}
 
+    Unit* GetTarget() override { return _requestedTarget; }
+
     bool AttackTarget(Unit* target)
     {
         return Attack(target);
     }
+
+    void SetRequestedTarget(Unit* target) { _requestedTarget = target; }
+
+private:
+    Unit* _requestedTarget = nullptr;
+};
+
+bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
+{
+    // Only consult the native raid DPS-hold rules audited for Playerbots #3040.
+    return name == "magtheridon hold dps" ||
+           name == "hydross the unstable hold dps" ||
+           name == "leotheras the blind hold dps" ||
+           name == "fathom-lord karathress start hold dps" ||
+           name == "fathom-lord karathress blessing hold dps" ||
+           name == "kael'thas sunstrider hold dps";
+}
+
+bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, BridgeAttackAction& attack)
+{
+    Engine const* const engine = botAI->GetCurrentEngine();
+    if (!engine)
+        return false;
+
+    for (Multiplier* const multiplier : engine->GetMultipliers())
+        if (multiplier && IsBridgeRaidDpsHoldMultiplier(multiplier->getName()) &&
+            multiplier->GetValue(&attack) <= 0.0f)
+            return true;
+
+    return false;
+}
+
+enum class BridgeAttackOrderResult
+{
+    Applied,
+    Failed,
+    RaidDpsHold
 };
 
 bool IsAllowedAttackAudience(std::string const& audience)
@@ -13095,45 +13135,50 @@ bool BotMatchesAttackAudience(PlayerbotAI* botAI, Player* bot, std::string const
     return false;
 }
 
-bool ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
+BridgeAttackOrderResult ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
 {
     if (!requester || !bot || !requester->GetSession() || !bot->GetSession() ||
         !requester->IsInWorld() || !bot->IsInWorld() || !targetGuid)
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     PlayerbotAI* const botAI = GetBotAI(bot);
     if (!botAI || !botAI->GetSecurity() ||
         !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     AiObjectContext* const context = botAI->GetAiObjectContext();
     if (!context)
-        return false;
+        return BridgeAttackOrderResult::Failed;
 
     Unit* const target = botAI->GetUnit(targetGuid);
     if (!target || !target->IsInWorld())
-        return false;
+        return BridgeAttackOrderResult::Failed;
+
+    BridgeAttackAction attack(botAI);
+    attack.SetRequestedTarget(target);
+    if (IsBridgeAttackHeldByRaid(botAI, attack))
+        return BridgeAttackOrderResult::RaidDpsHold;
 
     GuidVector const previousPrioritized = context->GetValue<GuidVector>("prioritized targets")->Get();
     GuidVector const requestedPrioritized = {targetGuid};
     context->GetValue<GuidVector>("prioritized targets")->Set(requestedPrioritized);
 
-    BridgeAttackAction attack(botAI);
     if (!attack.AttackTarget(target))
     {
         context->GetValue<GuidVector>("prioritized targets")->Set(previousPrioritized);
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     context->GetValue<ObjectGuid>("pull target")->Set(targetGuid);
 
-    return bot->GetTarget() == targetGuid &&
+    bool const applied = bot->GetTarget() == targetGuid &&
         context->GetValue<Unit*>("current target")->Get() == target &&
         botAI->GetState() == BOT_STATE_COMBAT;
+    return applied ? BridgeAttackOrderResult::Applied : BridgeAttackOrderResult::Failed;
 }
 
 void SendAttackOrderAck(
@@ -13206,6 +13251,7 @@ void RunAttackOrderCommand(
     uint32 matched = 0;
     uint32 succeeded = 0;
     uint32 failed = 0;
+    uint32 held = 0;
     bool botLimitExceeded = false;
 
     for (Player* const bot : GetBridgeVisibleBots(requester))
@@ -13224,10 +13270,15 @@ void RunAttackOrderCommand(
         }
 
         ++matched;
-        if (ApplyNativeAttackOrder(requester, bot, targetGuid))
+        BridgeAttackOrderResult const result = ApplyNativeAttackOrder(requester, bot, targetGuid);
+        if (result == BridgeAttackOrderResult::Applied)
             ++succeeded;
         else
+        {
             ++failed;
+            if (result == BridgeAttackOrderResult::RaidDpsHold)
+                ++held;
+        }
     }
 
     std::string reason = "OK";
@@ -13237,6 +13288,8 @@ void RunAttackOrderCommand(
         reason = "NO_BOTS";
     else if (failed > 0 && succeeded > 0)
         reason = "PARTIAL";
+    else if (held == matched)
+        reason = "RAID_DPS_HOLD";
     else if (failed > 0)
         reason = "FAILED";
 
