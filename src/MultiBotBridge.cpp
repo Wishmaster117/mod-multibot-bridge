@@ -13059,17 +13059,17 @@ class BridgeAttackAction final : public AttackAction
 public:
     explicit BridgeAttackAction(PlayerbotAI* botAI) : AttackAction(botAI, "bridge attack") {}
 
-    Unit* GetTarget() override { return requestedTarget; }
+    Unit* GetTarget() override { return _requestedTarget; }
 
     bool AttackTarget(Unit* target)
     {
         return Attack(target);
     }
 
-    void SetRequestedTarget(Unit* target) { requestedTarget = target; }
+    void SetRequestedTarget(Unit* target) { _requestedTarget = target; }
 
 private:
-    Unit* requestedTarget = nullptr;
+    Unit* _requestedTarget = nullptr;
 };
 
 bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
