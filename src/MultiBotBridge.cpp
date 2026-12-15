@@ -6386,6 +6386,10 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
             sold += before - after;
     }
 
+    // Match native bulk-sale stack consolidation only after a confirmed sale.
+    if (sold)
+        botAI->ConsolidateItems();
+
     if (!sold && reason.empty())
         reason = "FAILED";
 
@@ -6828,6 +6832,10 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         if (before > after)
             sold += before - after;
     }
+
+    // Match native bulk-sale stack consolidation only after a confirmed sale.
+    if (sold)
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
