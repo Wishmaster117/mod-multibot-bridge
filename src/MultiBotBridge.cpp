@@ -6320,6 +6320,13 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         return 0;
     }
 
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return 0;
+    }
+
     Creature* const vendor = FindNearbyInteractiveVendor(bot);
     if (!vendor)
     {
@@ -6385,6 +6392,10 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         if (before > after)
             sold += before - after;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
@@ -6763,6 +6774,13 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         return 0;
     }
 
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return 0;
+    }
+
     Creature* const vendor = FindNearbyInteractiveVendor(bot);
     if (!vendor)
     {
@@ -6828,6 +6846,10 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         if (before > after)
             sold += before - after;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
