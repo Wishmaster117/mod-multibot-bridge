@@ -9251,6 +9251,153 @@ void RunVendorBuybackCommand(
 // MB_VENDOR_BUYBACK_V1_END
 
 
+// MB_OPEN_JUNK_RESIDUAL_V1_BEGIN
+void SendInventoryItemActionResult(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, std::string const& action,
+    uint32 itemId, std::string const& reason, uint32 moved)
+{
+    std::ostringstream payload;
+    payload << UrlEncodeField(botName)
+        << kFieldSeparator << token
+        << kFieldSeparator << action
+        << kFieldSeparator << itemId
+        << kFieldSeparator << (moved ? "OK" : "ERR")
+        << kFieldSeparator << UrlEncodeField(reason)
+        << kFieldSeparator << moved;
+    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+}
+
+struct ResidualJunkOpen
+{
+    ObjectGuid botGuid;
+    ObjectGuid itemGuid;
+    uint32 itemId;
+    uint32 spellId;
+    uint32 stackBefore;
+    uint32 totalBefore;
+    uint32 mapId;
+    uint32 instanceId;
+};
+
+bool WasResidualJunkConsumed(Player* bot, ResidualJunkOpen const& pending)
+{
+    Item* const remaining = bot->GetItemByGuid(pending.itemGuid);
+    // Require both a change to the original stack and a net decrease, including bank.
+    return pending.stackBefore > 0 && pending.totalBefore > 0 &&
+        ((!remaining && pending.stackBefore == 1) ||
+            (remaining && remaining->GetEntry() == pending.itemId && remaining->GetCount() == pending.stackBefore - 1)) &&
+        bot->GetItemCount(pending.itemId, true) == pending.totalBefore - 1;
+}
+
+bool IsResidualJunkCastActive(Player* bot, ResidualJunkOpen const& pending)
+{
+    Spell* const spell = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    return spell && bot->IsNonMeleeSpellCast(false) &&
+        spell->GetSpellInfo()->Id == pending.spellId && spell->m_castItemGUID == pending.itemGuid;
+}
+
+void ScheduleResidualJunkOpenCheck(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, ResidualJunkOpen const& pending, uint32 attemptsLeft)
+{
+    // Only the requester is captured as a pointer, on its own event processor.
+    // Resolve the target again on every check; never retain an Item, Spell or bot pointer.
+    requester->m_Events.AddEventAtOffset([requester, replyType, botName, token, pending, attemptsLeft]()
+    {
+        if (!requester->GetSession())
+            return;
+
+        if (!requester->IsInWorld() || requester->IsBeingTeleported() ||
+            requester->GetMapId() != pending.mapId || requester->GetInstanceId() != pending.instanceId)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        Player* const bot = FindAuthorizedLocalInventoryBot(requester, botName);
+        if (!bot || bot->GetGUID() != pending.botGuid)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        if (IsResidualJunkCastActive(bot, pending))
+        {
+            if (attemptsLeft > 1)
+                ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, attemptsLeft - 1);
+            else
+                SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        bool const consumed = WasResidualJunkConsumed(bot, pending);
+        SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId,
+            consumed ? "OK" : "OPEN_FAILED", consumed ? 1 : 0);
+    }, std::chrono::milliseconds(250));
+}
+
+// True means an ACK is deferred. Otherwise the caller sends its usual immediate ACK.
+bool TryOpenResidualJunk(Player* requester, Player* bot, PlayerbotAI* botAI, ChatMsg replyType,
+    std::string const& botName, std::string const& token, uint32& itemId, uint32& moved, std::string& reason)
+{
+    // Reuse the current Playerbots classifier (clams / loot-creating junk).
+    Item* const item = botAI->FindOpenJunkItem();
+    if (!item)
+    {
+        reason = "NO_OPENABLE_ITEM";
+        return false;
+    }
+
+    reason = "OPEN_FAILED";
+    ItemTemplate const* const proto = item->GetTemplate();
+    if (!proto || item->m_lootGenerated || proto->StartQuest || proto->HasFlag(ITEM_FLAG_HAS_LOOT) ||
+        bot->CanUseItem(item) != EQUIP_ERR_OK || !bot->IsAlive() || bot->isMoving() ||
+        bot->IsNonMeleeSpellCast(false) || !bot->SpellQueue.empty())
+        return false;
+
+    itemId = item->GetEntry();
+    uint32 const spellId = proto->Spells[0].SpellId;
+    SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(spellId);
+    if (!spellInfo || proto->Spells[0].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE ||
+        spellInfo->Effects[0].Effect != SPELL_EFFECT_CREATE_RANDOM_ITEM || spellInfo->IsChanneled() ||
+        spellInfo->CalcCastTime(bot) > 10000 ||
+        (spellInfo->Targets & (TARGET_FLAG_ITEM | TARGET_FLAG_GAMEOBJECT | TARGET_FLAG_TRADE_ITEM)) ||
+        bot->GetSpellHistory()->HasCooldown(spellId, itemId) ||
+        !bot->CanExecutePendingSpellCastRequest(spellInfo, itemId) ||
+        !botAI->CanCastSpell(spellId, bot, false, nullptr, item))
+        return false;
+
+    // Do not dispatch extra on-use spells from custom multi-spell items by this path.
+    for (uint8 i = 1; i < MAX_ITEM_PROTO_SPELLS; ++i)
+        if (proto->Spells[i].SpellId && proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+            return false;
+
+    ResidualJunkOpen const pending{bot->GetGUID(), item->GetGUID(), itemId, spellId,
+        item->GetCount(), bot->GetItemCount(itemId, true), requester->GetMapId(), requester->GetInstanceId()};
+    // Use the ordinary Core item-use handler with an explicit self target, not a chat action.
+    WorldPacket packet(CMSG_USE_ITEM);
+    packet << item->GetBagSlot() << item->GetSlot() << uint8(1) << spellId
+           << pending.itemGuid << uint32(0) << uint8(0);
+    packet << uint32(TARGET_FLAG_UNIT) << bot->GetPackGUID();
+    bot->GetSession()->HandleUseItemOpcode(packet);
+
+    // The handler may have destroyed the item. Never dereference it afterwards.
+    if (WasResidualJunkConsumed(bot, pending))
+    {
+        moved = 1;
+        reason = "OK";
+        return false;
+    }
+
+    if (IsResidualJunkCastActive(bot, pending))
+    {
+        ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, 48);
+        return true;
+    }
+
+    return false;
+}
+// MB_OPEN_JUNK_RESIDUAL_V1_END
+
 void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, std::string const& itemIdValue, std::string const& countValue)
 {
     std::string const trimmedBotName = Trim(botName);
@@ -9393,7 +9540,8 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
 
                         if (!item)
                         {
-                            reason = "NO_OPENABLE_ITEM";
+                            if (TryOpenResidualJunk(requester, bot, botAI, replyType, effectiveBotName, token, itemId, moved, reason))
+                                return; // the requester-owned verification sends the final ACK
                         }
                         else
                         {
@@ -9427,22 +9575,12 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
             reason = "BAD_ACTION";
     }
 
-    bool const ok = moved > 0;
-    if (ok)
+    if (moved)
         reason = "OK";
     else if (reason.empty())
         reason = "FAILED";
 
-    std::ostringstream payload;
-    payload << UrlEncodeField(effectiveBotName)
-        << kFieldSeparator << token
-        << kFieldSeparator << action
-        << kFieldSeparator << itemId
-        << kFieldSeparator << (ok ? "OK" : "ERR")
-        << kFieldSeparator << UrlEncodeField(reason)
-        << kFieldSeparator << moved;
-
-    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+    SendInventoryItemActionResult(requester, replyType, effectiveBotName, token, action, itemId, reason, moved);
 }
 
 void SendEnchantTradePackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
