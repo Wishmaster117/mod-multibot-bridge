@@ -13074,25 +13074,75 @@ private:
 
 bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
 {
-    // Only consult the native raid DPS-hold rules audited for Playerbots #3040.
+    // Only consult audited native raid hold rules (Playerbots #3040 and #3111).
     return name == "magtheridon hold dps" ||
            name == "hydross the unstable hold dps" ||
            name == "leotheras the blind hold dps" ||
            name == "fathom-lord karathress start hold dps" ||
            name == "fathom-lord karathress blessing hold dps" ||
-           name == "kael'thas sunstrider hold dps";
+           name == "kael'thas sunstrider hold dps" ||
+           name == "kalecgos hold dps" ||
+           name == "felmyst wait for landing dps" ||
+           name == "eredar twins hold dps at start" ||
+           name == "eredar twins control threat" ||
+           name == "m'uru hold dps on entropius" ||
+           name == "m'uru hold dps on m'uru" ||
+           name == "kil'jaeden hold dps at start";
 }
 
-bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, BridgeAttackAction& attack)
+class ScopedBridgeRaidHoldTarget final
+{
+public:
+    ScopedBridgeRaidHoldTarget(Value<Unit*>* value, Unit* requestedTarget)
+        : _value(value), _previous(value ? value->Get() : nullptr)
+    {
+        // An unresolved current GUID also reads as null. Do not overwrite it.
+        if (_previous && requestedTarget && _previous != requestedTarget)
+        {
+            _value->Set(requestedTarget);
+            _changed = true;
+        }
+    }
+
+    ~ScopedBridgeRaidHoldTarget()
+    {
+        if (_changed)
+            _value->Set(_previous);
+    }
+
+    ScopedBridgeRaidHoldTarget(ScopedBridgeRaidHoldTarget const&) = delete;
+    ScopedBridgeRaidHoldTarget& operator=(ScopedBridgeRaidHoldTarget const&) = delete;
+
+private:
+    Value<Unit*>* _value;
+    Unit* _previous;
+    bool _changed = false;
+};
+
+bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, AiObjectContext* context, BridgeAttackAction& attack)
 {
     Engine const* const engine = botAI->GetCurrentEngine();
     if (!engine)
         return false;
 
     for (Multiplier* const multiplier : engine->GetMultipliers())
-        if (multiplier && IsBridgeRaidDpsHoldMultiplier(multiplier->getName()) &&
-            multiplier->GetValue(&attack) <= 0.0f)
+    {
+        if (!multiplier)
+            continue;
+
+        std::string const& name = multiplier->getName();
+        if (!IsBridgeRaidDpsHoldMultiplier(name))
+            continue;
+
+        // These rules also inspect the current target. Evaluate a switch with
+        // the intended target in both inputs, restoring the AI value on exit.
+        bool const checkSwitch =
+            name == "eredar twins control threat" || name == "kil'jaeden hold dps at start";
+        ScopedBridgeRaidHoldTarget targetView(
+            checkSwitch ? context->GetValue<Unit*>("current target") : nullptr, attack.GetTarget());
+        if (multiplier->GetValue(&attack) <= 0.0f)
             return true;
+    }
 
     return false;
 }
@@ -13160,7 +13210,7 @@ BridgeAttackOrderResult ApplyNativeAttackOrder(Player* requester, Player* bot, O
 
     BridgeAttackAction attack(botAI);
     attack.SetRequestedTarget(target);
-    if (IsBridgeAttackHeldByRaid(botAI, attack))
+    if (IsBridgeAttackHeldByRaid(botAI, context, attack))
         return BridgeAttackOrderResult::RaidDpsHold;
 
     GuidVector const previousPrioritized = context->GetValue<GuidVector>("prioritized targets")->Get();
@@ -17140,10 +17190,11 @@ bool ApplyNativeFormation(Player* bot, std::string const& formation)
     if (value->Save() == formation)
         return true;
 
-    if (!value->Load(formation))
+    if (!value->Load(formation) || value->Save() != formation)
         return false;
 
-    return value->Save() == formation;
+    PlayerbotRepository::instance().Save(botAI);
+    return true;
 }
 
 void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& encodedFormation)
