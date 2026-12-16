@@ -11055,18 +11055,6 @@ bool CreateManagedHunterPet(
     pet->SetPower(POWER_HAPPINESS, pet->GetMaxPower(Powers(POWER_HAPPINESS)));
     pet->SetHealth(pet->GetMaxHealth());
 
-    for (PetSpellMap::const_iterator itr = pet->m_spells.begin(); itr != pet->m_spells.end(); ++itr)
-    {
-        if (itr->second.state == PETSPELL_REMOVED)
-            continue;
-
-        SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(itr->first);
-        if (!spellInfo || spellInfo->IsPassive())
-            continue;
-
-        pet->ToggleAutocast(spellInfo, true);
-    }
-
     resultEntry = creature->Entry;
     resultName = creature->Name;
     reason = "OK";
