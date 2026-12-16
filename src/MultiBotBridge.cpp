@@ -2433,13 +2433,35 @@ static bool CompareSpellbookEntries(SpellbookEntryData const& left, SpellbookEnt
     return left.spellId < right.spellId;
 }
 
+bool IsSpellbookChainIgnored(std::set<uint32> const& skipSpells, uint32 spellId)
+{
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    return std::any_of(skipSpells.begin(), skipSpells.end(), [chainId](uint32 skippedId)
+    {
+        return sSpellMgr->GetFirstSpellInChain(skippedId) == chainId;
+    });
+}
+
+void AllowSpellbookChain(std::set<uint32>& skipSpells, uint32 spellId)
+{
+    // An earlier snapshot may have exposed a lower rank of the same spell.
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    for (auto it = skipSpells.begin(); it != skipSpells.end();)
+    {
+        if (sSpellMgr->GetFirstSpellInChain(*it) == chainId)
+            it = skipSpells.erase(it);
+        else
+            ++it;
+    }
+}
+
 std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
 {
     std::vector<SpellbookEntryData> entries;
     if (!bot)
         return entries;
 
-    std::set<std::string> seenNames;
+    std::map<uint32, std::size_t> indexByChain;
 
     for (PlayerSpellMap::const_iterator it = bot->GetSpellMap().begin(); it != bot->GetSpellMap().end(); ++it)
     {
@@ -2463,14 +2485,24 @@ std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
         if (spellName.empty())
             continue;
 
-        if (!seenNames.insert(spellName).second)
-            continue;
+        // Unranked spells use their own ID. Only eligible learned ranks compete.
+        uint32 const chainId = sSpellMgr->GetFirstSpellInChain(it->first);
+        auto const slot = indexByChain.emplace(chainId, entries.size());
+        if (slot.second)
+            entries.emplace_back();
 
-        SpellbookEntryData entry;
+        SpellbookEntryData& entry = entries[slot.first->second];
+        if (!slot.second)
+        {
+            uint8 const rank = sSpellMgr->GetSpellRank(it->first);
+            uint8 const currentRank = sSpellMgr->GetSpellRank(entry.spellId);
+            if (rank < currentRank || (rank == currentRank && it->first >= entry.spellId))
+                continue;
+        }
+
         entry.spellId = it->first;
         entry.schoolMask = spellInfo->SchoolMask;
         entry.spellName = spellName;
-        entries.push_back(entry);
     }
 
     std::sort(entries.begin(), entries.end(), CompareSpellbookEntries);
@@ -4972,7 +5004,7 @@ void SendSpellbookSnapshot(Player* requester, ChatMsg replyType, std::string con
     std::vector<SpellbookEntryData> const entries = BuildSpellbookEntries(bot);
     for (SpellbookEntryData const& entry : entries)
     {
-        bool const ignored = skipSpells.find(entry.spellId) != skipSpells.end();
+        bool const ignored = IsSpellbookChainIgnored(skipSpells, entry.spellId);
         std::ostringstream payload;
         payload << bot->GetName()
             << kFieldSeparator << requestToken
@@ -16473,19 +16505,19 @@ void RunSpellbookIgnoreCommand(
                 context->GetValue<std::set<uint32>&>("skip spells list")->Get();
 
             bool const wantIgnored = action == "IGNORE";
-            bool const wasIgnored = skipSpells.find(spellId) != skipSpells.end();
+            bool const wasIgnored = IsSpellbookChainIgnored(skipSpells, spellId);
 
             if (wantIgnored != wasIgnored)
             {
                 if (wantIgnored)
                     skipSpells.insert(spellId);
                 else
-                    skipSpells.erase(spellId);
+                    AllowSpellbookChain(skipSpells, spellId);
 
                 PlayerbotRepository::instance().Save(botAI);
             }
 
-            ignored = skipSpells.find(spellId) != skipSpells.end();
+            ignored = IsSpellbookChainIgnored(skipSpells, spellId);
             ok = ignored == wantIgnored;
             reason = ok ? "OK" : "FAILED";
         }
