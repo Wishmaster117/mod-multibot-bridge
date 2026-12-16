@@ -13074,13 +13074,20 @@ private:
 
 bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
 {
-    // Only consult the native raid DPS-hold rules audited for Playerbots #3040.
+    // Only consult audited native raid hold rules (Playerbots #3040 and #3111).
     return name == "magtheridon hold dps" ||
            name == "hydross the unstable hold dps" ||
            name == "leotheras the blind hold dps" ||
            name == "fathom-lord karathress start hold dps" ||
            name == "fathom-lord karathress blessing hold dps" ||
-           name == "kael'thas sunstrider hold dps";
+           name == "kael'thas sunstrider hold dps" ||
+           name == "kalecgos hold dps" ||
+           name == "felmyst wait for landing dps" ||
+           name == "eredar twins hold dps at start" ||
+           name == "eredar twins control threat" ||
+           name == "m'uru hold dps on entropius" ||
+           name == "m'uru hold dps on m'uru" ||
+           name == "kil'jaeden hold dps at start";
 }
 
 bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, BridgeAttackAction& attack)
@@ -17140,10 +17147,11 @@ bool ApplyNativeFormation(Player* bot, std::string const& formation)
     if (value->Save() == formation)
         return true;
 
-    if (!value->Load(formation))
+    if (!value->Load(formation) || value->Save() != formation)
         return false;
 
-    return value->Save() == formation;
+    PlayerbotRepository::instance().Save(botAI);
+    return true;
 }
 
 void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& encodedFormation)
