@@ -381,7 +381,7 @@ bool SendStateAddonPacket(Player* player, ChatMsg chatType, std::string const& o
 bool SendProtocolError(Player* player, ChatMsg chatType, std::string const& opcode, std::string const& requestType, std::string const& token, std::string const& reason);
 void SendOutfitPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
 bool SendOutfitFramedPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo);
 void RunInventoryItemMoveCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount, uint8 dstBag, uint8 dstSlot, uint32 dstItemId, uint32 dstCount);
 void RunInventoryItemTradeCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
 void RunInventoryItemDepositExactCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
@@ -467,6 +467,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kEquipObserveCapability,
         kEquipEventsCapability,
         kInventoryExactCapability,
+        "INVENTORY_V2",
         kInventoryItemMoveCapability,
         kInventoryItemTradeCapability,
         kInventoryItemDepositExactCapability,
@@ -4493,7 +4494,7 @@ void SendInventoryExactBagPacket(
     SendAddonPacket(requester, replyType, "INV_BAG", payload.str());
 }
 
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo)
 {
     std::string const trimmedBotName = Trim(botName);
     Player* const bot = FindAuthorizedLocalInventoryBot(requester, trimmedBotName);
@@ -4567,6 +4568,7 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
         0);
 
     std::vector<Item*> const items = botAI->GetInventoryItems();
+    uint32 itemCount = 0;
     for (Item* const item : items)
     {
         if (!item)
@@ -4584,7 +4586,33 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
                 << kFieldSeparator << proto->ItemId
                 << kFieldSeparator << item->GetCount()
                 << kFieldSeparator << (item->IsSoulBound() ? 1 : 0);
+        if (versionTwo)
+        {
+            // Keep the item counter as decimal text on the Lua side, never a double.
+            payload << kFieldSeparator << static_cast<uint64>(item->GetGUID().GetCounter())
+                    << kFieldSeparator << static_cast<uint32>(proto->Class)
+                    << kFieldSeparator << static_cast<uint32>(proto->Quality)
+                    << kFieldSeparator << (proto->Class == ITEM_CLASS_KEY ? 1 : 0);
+            if (!IsAddonPacketWithinBudget("INV_ITEM_LOC", payload.str()))
+                break; // The count mismatch below rejects this snapshot.
+        }
         SendAddonPacket(requester, replyType, "INV_ITEM_LOC", payload.str());
+        ++itemCount;
+    }
+
+    if (versionTwo)
+    {
+        // Bag records include the backpack, each equipped bag slot and the keyring.
+        if (itemCount != items.size())
+            SendAddonPacket(requester, replyType, "INV_EXACT_ERROR", prefixPayload + std::string(1, kFieldSeparator) + "INCOMPLETE");
+        else
+        {
+            std::ostringstream totals;
+            totals << prefixPayload << kFieldSeparator << bot->GetMoney()
+                   << kFieldSeparator << (2 + INVENTORY_SLOT_BAG_END - INVENTORY_SLOT_BAG_START)
+                   << kFieldSeparator << itemCount;
+            SendAddonPacket(requester, replyType, "INV_TOTALS", totals.str());
+        }
     }
 
     SendAddonPacket(requester, replyType, "INV_EXACT_END", bot->GetName() + std::string(1, kFieldSeparator) + requestToken);
@@ -21582,7 +21610,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
-        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
+        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
             requestType == "SPELLBOOK" || requestType == "BOT_SKILLS" || requestType == "BOT_REPUTATIONS" ||
             requestType == "BOT_EMBLEMS" || requestType == "OUTFITS" || requestType == "OUTFITS_FRAMED" || requestType == "TRAINER")
         {
@@ -21598,7 +21626,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
             if (requestType == "INVENTORY")
                 SendInventorySnapshot(player, replyType, fields[1], fields[2]);
-            else if (requestType == "INVENTORY_EXACT")
+            else if (requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2")
             {
                 if (!ConsumeInventoryExactRateLimit(player))
                 {
@@ -21612,7 +21640,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                     SendAddonPacket(player, replyType, "INV_EXACT_END", prefixPayload);
                     return true;
                 }
-                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2]);
+                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2], requestType == "INVENTORY_V2");
             }
             else if (requestType == "BUYBACK")
                 SendVendorBuybackPackets(player, replyType, fields[1], fields[2]);
