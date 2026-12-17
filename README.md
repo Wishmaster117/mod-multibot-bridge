@@ -604,4 +604,11 @@ Playerbots HEAD: 037c01418b5d01506917a3db9b44fd56ac5f965c
 
 ### Optional party gathering alerts
 
-Enable MultiBotBridge.GatheringAlerts.Enable in the module configuration and reload config. The module observes locally controlled, non-random party bots with Herbalism or Mining. It checks cached nearby game objects every two seconds by default, checks the node's gathering profession, required skill and mining tools without requiring immediate interaction height or direct line of sight, and whispers a name, distance, direction and zone coordinates to the controlling player. It does not move or gather. At most one new node is reported per scan, prioritising the nearest eligible unreported node. Different nodes can be reported on consecutive scans; the same object is remembered until it has been absent for five minutes by default, even if multiple bots spot it. The bounded history remembers up to 256 nodes per player and evicts the oldest report when full. The initial feature is disabled by default.
+Set `MultiBotBridge.GatheringAlerts.Enable = 1` and reload the configuration. The default is off. Players opt in under **Units → Gathering alerts** in MultiBot Chatless. Only owned, controlled party bots with the non-combat **Gather** strategy participate. No Playerbots changes are required.
+
+Every two seconds by default, Bridge checks the nearby object cache for the nearest unreported eligible node. Spotting checks visibility, profession, skill and native mining tool categories without imposing interaction height or direct line of sight. Combat suspends detection. Spotting never issues movement or gather commands.
+
+Each player remembers up to 256 node GUIDs across bots. The same node becomes eligible after five minutes away by default. Group, map and instance changes clear history. Logout and opting out discard session state.
+
+- Capability `GATHERING_ALERTS_V1`. After capability negotiation and when preferences change, send `GATHERING_PREFS_SET` with one digit (0 off, 1 mining, 2 herbalism, 3 both). `GATHERING_PREFS_ACK` returns that digit or `OFF` when the administrator has disabled scans. Opt-in survives config reload in the current session.
+- `GATHERING_ALERT` fields in order are bot name, object entry, skill ID, yards, direction (0 north through 7 northeast, counterclockwise), zone ID, X and Y in tenths of a percent, resource name and zone name. Text uses standard Bridge field escaping. Chatless handles local messages and optional sound and waypoints.
