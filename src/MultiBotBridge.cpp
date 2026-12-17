@@ -33,6 +33,7 @@
 #include "RandomPlayerbotMgr.h"
 #include "ReputationMgr.h"
 #include "AttackAction.h"
+#include "Engine.h"
 #include "AiObjectContext.h"
 #include "AiFactory.h"
 #include "Event.h"
@@ -44,6 +45,7 @@
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
 #include "Spell.h"
+#include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "Trainer.h"
 #include "Unit.h"
@@ -2431,13 +2433,35 @@ static bool CompareSpellbookEntries(SpellbookEntryData const& left, SpellbookEnt
     return left.spellId < right.spellId;
 }
 
+bool IsSpellbookChainIgnored(std::set<uint32> const& skipSpells, uint32 spellId)
+{
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    return std::any_of(skipSpells.begin(), skipSpells.end(), [chainId](uint32 skippedId)
+    {
+        return sSpellMgr->GetFirstSpellInChain(skippedId) == chainId;
+    });
+}
+
+void AllowSpellbookChain(std::set<uint32>& skipSpells, uint32 spellId)
+{
+    // An earlier snapshot may have exposed a lower rank of the same spell.
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    for (auto it = skipSpells.begin(); it != skipSpells.end();)
+    {
+        if (sSpellMgr->GetFirstSpellInChain(*it) == chainId)
+            it = skipSpells.erase(it);
+        else
+            ++it;
+    }
+}
+
 std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
 {
     std::vector<SpellbookEntryData> entries;
     if (!bot)
         return entries;
 
-    std::set<std::string> seenNames;
+    std::map<uint32, std::size_t> indexByChain;
 
     for (PlayerSpellMap::const_iterator it = bot->GetSpellMap().begin(); it != bot->GetSpellMap().end(); ++it)
     {
@@ -2461,14 +2485,24 @@ std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
         if (spellName.empty())
             continue;
 
-        if (!seenNames.insert(spellName).second)
-            continue;
+        // Unranked spells use their own ID. Only eligible learned ranks compete.
+        uint32 const chainId = sSpellMgr->GetFirstSpellInChain(it->first);
+        auto const slot = indexByChain.emplace(chainId, entries.size());
+        if (slot.second)
+            entries.emplace_back();
 
-        SpellbookEntryData entry;
+        SpellbookEntryData& entry = entries[slot.first->second];
+        if (!slot.second)
+        {
+            uint8 const rank = sSpellMgr->GetSpellRank(it->first);
+            uint8 const currentRank = sSpellMgr->GetSpellRank(entry.spellId);
+            if (rank < currentRank || (rank == currentRank && it->first >= entry.spellId))
+                continue;
+        }
+
         entry.spellId = it->first;
         entry.schoolMask = spellInfo->SchoolMask;
         entry.spellName = spellName;
-        entries.push_back(entry);
     }
 
     std::sort(entries.begin(), entries.end(), CompareSpellbookEntries);
@@ -2899,7 +2933,7 @@ std::string CastProfessionRecipeTarget(Player* bot, uint32 spellId, Item* target
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -2991,7 +3025,7 @@ std::string CastProfessionRecipe(Player* bot, uint32 spellId)
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -4970,7 +5004,7 @@ void SendSpellbookSnapshot(Player* requester, ChatMsg replyType, std::string con
     std::vector<SpellbookEntryData> const entries = BuildSpellbookEntries(bot);
     for (SpellbookEntryData const& entry : entries)
     {
-        bool const ignored = skipSpells.find(entry.spellId) != skipSpells.end();
+        bool const ignored = IsSpellbookChainIgnored(skipSpells, entry.spellId);
         std::ostringstream payload;
         payload << bot->GetName()
             << kFieldSeparator << requestToken
@@ -6319,6 +6353,13 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         return 0;
     }
 
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return 0;
+    }
+
     Creature* const vendor = FindNearbyInteractiveVendor(bot);
     if (!vendor)
     {
@@ -6384,6 +6425,10 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         if (before > after)
             sold += before - after;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
@@ -6762,6 +6807,13 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         return 0;
     }
 
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return 0;
+    }
+
     Creature* const vendor = FindNearbyInteractiveVendor(bot);
     if (!vendor)
     {
@@ -6827,6 +6879,10 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         if (before > after)
             sold += before - after;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
@@ -8872,7 +8928,7 @@ void RunInventoryItemUseCommand(
                                 {
                                     ObjectGuid const sourceGuid = sourceItem->GetGUID();
                                     uint32 const beforeCount = sourceItem->GetCount();
-                                    bool const hadCooldown = bot->HasSpellCooldown(spellId);
+                                    bool const hadCooldown = bot->GetSpellHistory()->HasCooldown(spellId, 0, true);
 
                                     uint32 const targetMask =
                                         (spellInfo->Targets & TARGET_FLAG_UNIT) ? TARGET_FLAG_UNIT : TARGET_FLAG_NONE;
@@ -8887,7 +8943,7 @@ void RunInventoryItemUseCommand(
 
                                     Item* const sourceAfter = bot->GetItemByGuid(sourceGuid);
                                     bool const consumed = !sourceAfter || sourceAfter->GetCount() < beforeCount;
-                                    bool const cooldownStarted = !hadCooldown && bot->HasSpellCooldown(spellId);
+                                    bool const cooldownStarted = !hadCooldown && bot->GetSpellHistory()->HasCooldown(spellId, 0, true);
                                     bool const castStarted = bot->IsNonMeleeSpellCast(false);
                                     used = consumed || cooldownStarted || castStarted;
                                     reason = used ? "OK" : "CAST_FAILED";
@@ -9250,6 +9306,153 @@ void RunVendorBuybackCommand(
 // MB_VENDOR_BUYBACK_V1_END
 
 
+// MB_OPEN_JUNK_RESIDUAL_V1_BEGIN
+void SendInventoryItemActionResult(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, std::string const& action,
+    uint32 itemId, std::string const& reason, uint32 moved)
+{
+    std::ostringstream payload;
+    payload << UrlEncodeField(botName)
+        << kFieldSeparator << token
+        << kFieldSeparator << action
+        << kFieldSeparator << itemId
+        << kFieldSeparator << (moved ? "OK" : "ERR")
+        << kFieldSeparator << UrlEncodeField(reason)
+        << kFieldSeparator << moved;
+    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+}
+
+struct ResidualJunkOpen
+{
+    ObjectGuid botGuid;
+    ObjectGuid itemGuid;
+    uint32 itemId;
+    uint32 spellId;
+    uint32 stackBefore;
+    uint32 totalBefore;
+    uint32 mapId;
+    uint32 instanceId;
+};
+
+bool WasResidualJunkConsumed(Player* bot, ResidualJunkOpen const& pending)
+{
+    Item* const remaining = bot->GetItemByGuid(pending.itemGuid);
+    // Require both a change to the original stack and a net decrease, including bank.
+    return pending.stackBefore > 0 && pending.totalBefore > 0 &&
+        ((!remaining && pending.stackBefore == 1) ||
+            (remaining && remaining->GetEntry() == pending.itemId && remaining->GetCount() == pending.stackBefore - 1)) &&
+        bot->GetItemCount(pending.itemId, true) == pending.totalBefore - 1;
+}
+
+bool IsResidualJunkCastActive(Player* bot, ResidualJunkOpen const& pending)
+{
+    Spell* const spell = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    return spell && bot->IsNonMeleeSpellCast(false) &&
+        spell->GetSpellInfo()->Id == pending.spellId && spell->m_castItemGUID == pending.itemGuid;
+}
+
+void ScheduleResidualJunkOpenCheck(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, ResidualJunkOpen const& pending, uint32 attemptsLeft)
+{
+    // Only the requester is captured as a pointer, on its own event processor.
+    // Resolve the target again on every check; never retain an Item, Spell or bot pointer.
+    requester->m_Events.AddEventAtOffset([requester, replyType, botName, token, pending, attemptsLeft]()
+    {
+        if (!requester->GetSession())
+            return;
+
+        if (!requester->IsInWorld() || requester->IsBeingTeleported() ||
+            requester->GetMapId() != pending.mapId || requester->GetInstanceId() != pending.instanceId)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        Player* const bot = FindAuthorizedLocalInventoryBot(requester, botName);
+        if (!bot || bot->GetGUID() != pending.botGuid)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        if (IsResidualJunkCastActive(bot, pending))
+        {
+            if (attemptsLeft > 1)
+                ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, attemptsLeft - 1);
+            else
+                SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        bool const consumed = WasResidualJunkConsumed(bot, pending);
+        SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId,
+            consumed ? "OK" : "OPEN_FAILED", consumed ? 1 : 0);
+    }, std::chrono::milliseconds(250));
+}
+
+// True means an ACK is deferred. Otherwise the caller sends its usual immediate ACK.
+bool TryOpenResidualJunk(Player* requester, Player* bot, PlayerbotAI* botAI, ChatMsg replyType,
+    std::string const& botName, std::string const& token, uint32& itemId, uint32& moved, std::string& reason)
+{
+    // Reuse the current Playerbots classifier (clams / loot-creating junk).
+    Item* const item = botAI->FindOpenJunkItem();
+    if (!item)
+    {
+        reason = "NO_OPENABLE_ITEM";
+        return false;
+    }
+
+    reason = "OPEN_FAILED";
+    ItemTemplate const* const proto = item->GetTemplate();
+    if (!proto || item->m_lootGenerated || proto->StartQuest || proto->HasFlag(ITEM_FLAG_HAS_LOOT) ||
+        bot->CanUseItem(item) != EQUIP_ERR_OK || !bot->IsAlive() || bot->isMoving() ||
+        bot->IsNonMeleeSpellCast(false) || !bot->SpellQueue.empty())
+        return false;
+
+    itemId = item->GetEntry();
+    uint32 const spellId = proto->Spells[0].SpellId;
+    SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(spellId);
+    if (!spellInfo || proto->Spells[0].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE ||
+        spellInfo->Effects[0].Effect != SPELL_EFFECT_CREATE_RANDOM_ITEM || spellInfo->IsChanneled() ||
+        spellInfo->CalcCastTime(bot) > 10000 ||
+        (spellInfo->Targets & (TARGET_FLAG_ITEM | TARGET_FLAG_GAMEOBJECT | TARGET_FLAG_TRADE_ITEM)) ||
+        bot->GetSpellHistory()->HasCooldown(spellId, itemId) ||
+        !bot->CanExecutePendingSpellCastRequest(spellInfo, itemId) ||
+        !botAI->CanCastSpell(spellId, bot, false, nullptr, item))
+        return false;
+
+    // Do not dispatch extra on-use spells from custom multi-spell items by this path.
+    for (uint8 i = 1; i < MAX_ITEM_PROTO_SPELLS; ++i)
+        if (proto->Spells[i].SpellId && proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+            return false;
+
+    ResidualJunkOpen const pending{bot->GetGUID(), item->GetGUID(), itemId, spellId,
+        item->GetCount(), bot->GetItemCount(itemId, true), requester->GetMapId(), requester->GetInstanceId()};
+    // Use the ordinary Core item-use handler with an explicit self target, not a chat action.
+    WorldPacket packet(CMSG_USE_ITEM);
+    packet << item->GetBagSlot() << item->GetSlot() << uint8(1) << spellId
+           << pending.itemGuid << uint32(0) << uint8(0);
+    packet << uint32(TARGET_FLAG_UNIT) << bot->GetPackGUID();
+    bot->GetSession()->HandleUseItemOpcode(packet);
+
+    // The handler may have destroyed the item. Never dereference it afterwards.
+    if (WasResidualJunkConsumed(bot, pending))
+    {
+        moved = 1;
+        reason = "OK";
+        return false;
+    }
+
+    if (IsResidualJunkCastActive(bot, pending))
+    {
+        ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, 48);
+        return true;
+    }
+
+    return false;
+}
+// MB_OPEN_JUNK_RESIDUAL_V1_END
+
 void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, std::string const& itemIdValue, std::string const& countValue)
 {
     std::string const trimmedBotName = Trim(botName);
@@ -9392,7 +9595,8 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
 
                         if (!item)
                         {
-                            reason = "NO_OPENABLE_ITEM";
+                            if (TryOpenResidualJunk(requester, bot, botAI, replyType, effectiveBotName, token, itemId, moved, reason))
+                                return; // the requester-owned verification sends the final ACK
                         }
                         else
                         {
@@ -9426,22 +9630,12 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
             reason = "BAD_ACTION";
     }
 
-    bool const ok = moved > 0;
-    if (ok)
+    if (moved)
         reason = "OK";
     else if (reason.empty())
         reason = "FAILED";
 
-    std::ostringstream payload;
-    payload << UrlEncodeField(effectiveBotName)
-        << kFieldSeparator << token
-        << kFieldSeparator << action
-        << kFieldSeparator << itemId
-        << kFieldSeparator << (ok ? "OK" : "ERR")
-        << kFieldSeparator << UrlEncodeField(reason)
-        << kFieldSeparator << moved;
-
-    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+    SendInventoryItemActionResult(requester, replyType, effectiveBotName, token, action, itemId, reason, moved);
 }
 
 void SendEnchantTradePackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
@@ -9562,7 +9756,7 @@ std::string ValidateEnchantTradeContext(Player* requester, Player* bot, uint32 s
         return "IN_FLIGHT";
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
     if (!bot->IsStandState())
     {
@@ -10892,18 +11086,6 @@ bool CreateManagedHunterPet(
     pet->SetLevel(bot->GetLevel());
     pet->SetPower(POWER_HAPPINESS, pet->GetMaxPower(Powers(POWER_HAPPINESS)));
     pet->SetHealth(pet->GetMaxHealth());
-
-    for (PetSpellMap::const_iterator itr = pet->m_spells.begin(); itr != pet->m_spells.end(); ++itr)
-    {
-        if (itr->second.state == PETSPELL_REMOVED)
-            continue;
-
-        SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(itr->first);
-        if (!spellInfo || spellInfo->IsPassive())
-            continue;
-
-        pet->ToggleAutocast(spellInfo, true);
-    }
 
     resultEntry = creature->Entry;
     resultName = creature->Name;
@@ -12897,10 +13079,99 @@ class BridgeAttackAction final : public AttackAction
 public:
     explicit BridgeAttackAction(PlayerbotAI* botAI) : AttackAction(botAI, "bridge attack") {}
 
+    Unit* GetTarget() override { return _requestedTarget; }
+
     bool AttackTarget(Unit* target)
     {
         return Attack(target);
     }
+
+    void SetRequestedTarget(Unit* target) { _requestedTarget = target; }
+
+private:
+    Unit* _requestedTarget = nullptr;
+};
+
+bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
+{
+    // Only consult audited native raid hold rules (Playerbots #3040 and #3111).
+    return name == "magtheridon hold dps" ||
+           name == "hydross the unstable hold dps" ||
+           name == "leotheras the blind hold dps" ||
+           name == "fathom-lord karathress start hold dps" ||
+           name == "fathom-lord karathress blessing hold dps" ||
+           name == "kael'thas sunstrider hold dps" ||
+           name == "kalecgos hold dps" ||
+           name == "felmyst wait for landing dps" ||
+           name == "eredar twins hold dps at start" ||
+           name == "eredar twins control threat" ||
+           name == "m'uru hold dps on entropius" ||
+           name == "m'uru hold dps on m'uru" ||
+           name == "kil'jaeden hold dps at start";
+}
+
+class ScopedBridgeRaidHoldTarget final
+{
+public:
+    ScopedBridgeRaidHoldTarget(Value<Unit*>* value, Unit* requestedTarget)
+        : _value(value), _previous(value ? value->Get() : nullptr)
+    {
+        // An unresolved current GUID also reads as null. Do not overwrite it.
+        if (_previous && requestedTarget && _previous != requestedTarget)
+        {
+            _value->Set(requestedTarget);
+            _changed = true;
+        }
+    }
+
+    ~ScopedBridgeRaidHoldTarget()
+    {
+        if (_changed)
+            _value->Set(_previous);
+    }
+
+    ScopedBridgeRaidHoldTarget(ScopedBridgeRaidHoldTarget const&) = delete;
+    ScopedBridgeRaidHoldTarget& operator=(ScopedBridgeRaidHoldTarget const&) = delete;
+
+private:
+    Value<Unit*>* _value;
+    Unit* _previous;
+    bool _changed = false;
+};
+
+bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, AiObjectContext* context, BridgeAttackAction& attack)
+{
+    Engine const* const engine = botAI->GetCurrentEngine();
+    if (!engine)
+        return false;
+
+    for (Multiplier* const multiplier : engine->GetMultipliers())
+    {
+        if (!multiplier)
+            continue;
+
+        std::string const& name = multiplier->getName();
+        if (!IsBridgeRaidDpsHoldMultiplier(name))
+            continue;
+
+        // These rules also inspect the current target. Evaluate a switch with
+        // the intended target in both inputs, restoring the AI value on exit.
+        bool const checkSwitch =
+            name == "eredar twins control threat" || name == "kil'jaeden hold dps at start";
+        ScopedBridgeRaidHoldTarget targetView(
+            checkSwitch ? context->GetValue<Unit*>("current target") : nullptr, attack.GetTarget());
+        if (multiplier->GetValue(&attack) <= 0.0f)
+            return true;
+    }
+
+    return false;
+}
+
+enum class BridgeAttackOrderResult
+{
+    Applied,
+    Failed,
+    RaidDpsHold
 };
 
 bool IsAllowedAttackAudience(std::string const& audience)
@@ -12934,45 +13205,50 @@ bool BotMatchesAttackAudience(PlayerbotAI* botAI, Player* bot, std::string const
     return false;
 }
 
-bool ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
+BridgeAttackOrderResult ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
 {
     if (!requester || !bot || !requester->GetSession() || !bot->GetSession() ||
         !requester->IsInWorld() || !bot->IsInWorld() || !targetGuid)
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     PlayerbotAI* const botAI = GetBotAI(bot);
     if (!botAI || !botAI->GetSecurity() ||
         !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     AiObjectContext* const context = botAI->GetAiObjectContext();
     if (!context)
-        return false;
+        return BridgeAttackOrderResult::Failed;
 
     Unit* const target = botAI->GetUnit(targetGuid);
     if (!target || !target->IsInWorld())
-        return false;
+        return BridgeAttackOrderResult::Failed;
+
+    BridgeAttackAction attack(botAI);
+    attack.SetRequestedTarget(target);
+    if (IsBridgeAttackHeldByRaid(botAI, context, attack))
+        return BridgeAttackOrderResult::RaidDpsHold;
 
     GuidVector const previousPrioritized = context->GetValue<GuidVector>("prioritized targets")->Get();
     GuidVector const requestedPrioritized = {targetGuid};
     context->GetValue<GuidVector>("prioritized targets")->Set(requestedPrioritized);
 
-    BridgeAttackAction attack(botAI);
     if (!attack.AttackTarget(target))
     {
         context->GetValue<GuidVector>("prioritized targets")->Set(previousPrioritized);
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     context->GetValue<ObjectGuid>("pull target")->Set(targetGuid);
 
-    return bot->GetTarget() == targetGuid &&
+    bool const applied = bot->GetTarget() == targetGuid &&
         context->GetValue<Unit*>("current target")->Get() == target &&
         botAI->GetState() == BOT_STATE_COMBAT;
+    return applied ? BridgeAttackOrderResult::Applied : BridgeAttackOrderResult::Failed;
 }
 
 void SendAttackOrderAck(
@@ -13045,6 +13321,7 @@ void RunAttackOrderCommand(
     uint32 matched = 0;
     uint32 succeeded = 0;
     uint32 failed = 0;
+    uint32 held = 0;
     bool botLimitExceeded = false;
 
     for (Player* const bot : GetBridgeVisibleBots(requester))
@@ -13063,10 +13340,15 @@ void RunAttackOrderCommand(
         }
 
         ++matched;
-        if (ApplyNativeAttackOrder(requester, bot, targetGuid))
+        BridgeAttackOrderResult const result = ApplyNativeAttackOrder(requester, bot, targetGuid);
+        if (result == BridgeAttackOrderResult::Applied)
             ++succeeded;
         else
+        {
             ++failed;
+            if (result == BridgeAttackOrderResult::RaidDpsHold)
+                ++held;
+        }
     }
 
     std::string reason = "OK";
@@ -13076,6 +13358,8 @@ void RunAttackOrderCommand(
         reason = "NO_BOTS";
     else if (failed > 0 && succeeded > 0)
         reason = "PARTIAL";
+    else if (held == matched)
+        reason = "RAID_DPS_HOLD";
     else if (failed > 0)
         reason = "FAILED";
 
@@ -15691,7 +15975,8 @@ void ApplyPreparedAutogear(Player* requester, ChatMsg replyType,
 bool HandleAutogearRequest(Player* requester, ChatMsg replyType,
     std::vector<std::string> const& fields)
 {
-    std::string const& type = fields[0];
+    // HandleBridgeOpcode matches the request type case-insensitively, so this has to as well.
+    std::string const type = ToUpper(Trim(fields[0]));
     std::string const token = GetSafeErrorToken(fields, 1);
     std::size_t const expected = type == "AUTOGEAR_INFO" ? 3 : (type == "AUTOGEAR_PLAN" ? 6 : 2);
     if (fields.size() != expected)
@@ -15985,7 +16270,7 @@ bool ApplySpellbookCast(
         return false;
     }
 
-    if (bot->HasSpellCooldown(spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
     {
         reason = "NOT_READY";
         return false;
@@ -16221,19 +16506,19 @@ void RunSpellbookIgnoreCommand(
                 context->GetValue<std::set<uint32>&>("skip spells list")->Get();
 
             bool const wantIgnored = action == "IGNORE";
-            bool const wasIgnored = skipSpells.find(spellId) != skipSpells.end();
+            bool const wasIgnored = IsSpellbookChainIgnored(skipSpells, spellId);
 
             if (wantIgnored != wasIgnored)
             {
                 if (wantIgnored)
                     skipSpells.insert(spellId);
                 else
-                    skipSpells.erase(spellId);
+                    AllowSpellbookChain(skipSpells, spellId);
 
                 PlayerbotRepository::instance().Save(botAI);
             }
 
-            ignored = skipSpells.find(spellId) != skipSpells.end();
+            ignored = IsSpellbookChainIgnored(skipSpells, spellId);
             ok = ignored == wantIgnored;
             reason = ok ? "OK" : "FAILED";
         }
@@ -16926,10 +17211,11 @@ bool ApplyNativeFormation(Player* bot, std::string const& formation)
     if (value->Save() == formation)
         return true;
 
-    if (!value->Load(formation))
+    if (!value->Load(formation) || value->Save() != formation)
         return false;
 
-    return value->Save() == formation;
+    PlayerbotRepository::instance().Save(botAI);
+    return true;
 }
 
 void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& encodedFormation)
