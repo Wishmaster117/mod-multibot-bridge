@@ -601,3 +601,14 @@ Playerbots HEAD: 037c01418b5d01506917a3db9b44fd56ac5f965c
 ```
 
 `mod-playerbots` remains strictly read-only. The next work resumes the remaining automatic chat-path audit/cleanup; the external Beast Master module migration stays deferred until the very end of the main cleanup.
+
+### Optional party gathering alerts
+
+Set `MultiBotBridge.GatheringAlerts.Enable = 1` and reload the configuration. The default is off. Players opt in under **Units → Gathering alerts** in MultiBot Chatless. Only owned, controlled party bots with the non-combat **Gather** strategy participate. No Playerbots changes are required.
+
+Every two seconds by default, Bridge checks the nearby object cache for the nearest unreported eligible node. Spotting checks visibility, profession, skill and native mining tool categories without imposing interaction height or direct line of sight. Combat suspends detection. Spotting never issues movement or gather commands.
+
+Each player remembers up to 256 node GUIDs across bots. The same node becomes eligible after five minutes away by default. Group, map and instance changes clear history. Logout and opting out discard session state.
+
+- Capability `GATHERING_ALERTS_V1`. After capability negotiation and when preferences change, send `GATHERING_PREFS_SET` with one digit (0 off, 1 mining, 2 herbalism, 3 both). `GATHERING_PREFS_ACK` returns that digit or `OFF` when the administrator has disabled scans. Opt-in survives config reload in the current session.
+- `GATHERING_ALERT` fields in order are bot name, object entry, skill ID, yards, direction (0 north through 7 northeast, counterclockwise), zone ID, X and Y in tenths of a percent, resource name and zone name. Text uses standard Bridge field escaping. Chatless handles local messages and optional sound and waypoints.

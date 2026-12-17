@@ -10,3 +10,9 @@ MultiBotBridge.EnableConsoleLogs = 0
 # 1 = enabled (MultiBotBridge.log, 16 MiB x 4 files including rotations)
 # 0 = disabled (default)
 MultiBotBridge.EnableFileLogs = 0
+
+# Optional party gathering alerts (herbalism and mining). Disabled by default.
+MultiBotBridge.GatheringAlerts.Enable = 0
+MultiBotBridge.GatheringAlerts.Range = 60
+MultiBotBridge.GatheringAlerts.IntervalMs = 2000
+MultiBotBridge.GatheringAlerts.ExpiryMs = 300000
