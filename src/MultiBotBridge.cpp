@@ -22778,7 +22778,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     if (requestType == "ITEM_ACTION")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 6)
+        if (fields.size() != 6 && fields.size() != 7)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22793,7 +22793,15 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
         uint32 itemId = 0;
         uint32 count = 0;
         std::string const itemAction = ToUpper(fields[3]);
-        if (itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR" || itemAction == "OPEN_ITEMS")
+        // V2 callers can distinguish partial sales from a complete failure.
+        // Reject unversioned sales before the first inventory mutation.
+        bool const bulkSale = itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR";
+        if (fields.size() != (bulkSale ? 7u : 6u))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+        if (bulkSale && fields[6] != "V2")
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_ACTION");
+
+        if (bulkSale || itemAction == "OPEN_ITEMS")
         {
             if (fields[4] != "0" || fields[5] != "0")
                 return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
