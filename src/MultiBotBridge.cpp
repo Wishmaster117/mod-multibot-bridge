@@ -5365,6 +5365,14 @@ void RunTrainerLearnCommand(Player* requester, ChatMsg replyType, std::string co
         return;
     }
 
+    PlayerbotAI* const botAI = GetBotAI(bot);
+    if (!botAI || !botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
+    {
+        SendTrainerLearnResult(requester, replyType, effectiveBotName, token, expectedTrainerEntry, spellIdValue, false, "FORBIDDEN", 0, 0);
+        return;
+    }
+
     if (!expectedTrainerEntry)
     {
         SendTrainerLearnResult(requester, replyType, effectiveBotName, token, expectedTrainerEntry, spellIdValue, false, "NO_TRAINER", 0, 0);
@@ -9922,6 +9930,7 @@ void RunProfessionRecipeCraftCommand(Player* requester, ChatMsg replyType, std::
 
     Player* const bot = FindBotByName(requester, trimmedBotName);
     std::string const effectiveBotName = bot ? bot->GetName() : trimmedBotName;
+    PlayerbotAI* const botAI = bot ? GetBotAI(bot) : nullptr;
 
     uint32 actualItemId = expectedItemId;
     std::string result = "OK";
@@ -9929,6 +9938,9 @@ void RunProfessionRecipeCraftCommand(Player* requester, ChatMsg replyType, std::
         result = "RATE_LIMIT";
     else if (!RegisterCraftRecipeToken(requester, token))
         result = "REPLAY";
+    else if (botAI && (!botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester)))
+        result = "FORBIDDEN";
     else
         result = ValidateProfessionRecipeCraft(bot, skillId, spellId, expectedItemId, actualItemId);
 
@@ -10087,13 +10099,17 @@ bool IsAllowedPositionCommand(std::string const& command)
     return command == "disperse disable" || command.rfind("disperse set ", 0) == 0;
 }
 
-bool ApplyNativeDisperseCommand(Player* bot, std::string const& command)
+bool ApplyNativeDisperseCommand(Player* requester, Player* bot, std::string const& command)
 {
-    if (!bot)
+    if (!requester || !bot)
         return false;
 
     PlayerbotAI* const ai = sPlayerbotsMgr.GetPlayerbotAI(bot);
     if (!ai || !ai->GetAiObjectContext())
+        return false;
+
+    if (!ai->GetSecurity() ||
+        !ai->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
         return false;
 
     float distance = 0.0f;
@@ -17255,13 +17271,14 @@ void SendFormationPackets(Player* requester, ChatMsg replyType, std::string cons
     SendAddonPacket(requester, replyType, "FORMATIONS_END", endPayload.str());
 }
 
-bool ApplyNativeFormation(Player* bot, std::string const& formation)
+bool ApplyNativeFormation(Player* requester, Player* bot, std::string const& formation)
 {
-    if (!bot || !IsAllowedFormationName(formation))
+    if (!requester || !bot || !IsAllowedFormationName(formation))
         return false;
 
     PlayerbotAI* const botAI = GetBotAI(bot);
-    if (!botAI)
+    if (!botAI || !botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
         return false;
 
     AiObjectContext* const context = botAI->GetAiObjectContext();
@@ -17320,7 +17337,7 @@ void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const
             if (!bot || bot->GetGroup() != requesterGroup)
                 continue;
 
-            if (ApplyNativeFormation(bot, formation))
+            if (ApplyNativeFormation(requester, bot, formation))
                 ++succeeded;
             else
                 ++failed;
@@ -17531,7 +17548,7 @@ void RunPositionCommand(Player* requester, ChatMsg replyType, std::string const&
             if (!BotMatchesCombatScope(requester, bot, scope, target))
                 continue;
 
-            if (ApplyNativeDisperseCommand(bot, command))
+            if (ApplyNativeDisperseCommand(requester, bot, command))
                 ++executed;
         }
     }
