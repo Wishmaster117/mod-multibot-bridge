@@ -8547,6 +8547,12 @@ void RunInventoryItemTradeCommand(
                 TradeData* const botTrade = bot->GetTradeData();
                 TradeData* const requesterTrade = requester->GetTradeData();
 
+                // Soulbound gear goes in the "will not be traded" slot, where the requester can enchant it.
+                bool const enchantOnly = sourceItem && sourceItem->IsSoulBound() &&
+                    (sourceItem->GetTemplate()->Class == ITEM_CLASS_WEAPON ||
+                    sourceItem->GetTemplate()->Class == ITEM_CLASS_ARMOR) &&
+                    (!sourceItem->CanBeTraded(false, true) || sourceItem->IsBindedNotWith(requester));
+
                 if (!sourceItem)
                     reason = "SOURCE_STALE";
                 else if (!botTrade || !requesterTrade)
@@ -8555,13 +8561,15 @@ void RunInventoryItemTradeCommand(
                     reason = "WRONG_TRADER";
                 else if (botTrade->HasItem(sourceItem->GetGUID()))
                     reason = "ALREADY_IN_TRADE";
-                else if (!sourceItem->CanBeTraded(false, true))
+                else if (!enchantOnly && !sourceItem->CanBeTraded(false, true))
                     reason = "NOT_TRADABLE";
-                else if (sourceItem->IsBindedNotWith(requester))
+                else if (!enchantOnly && sourceItem->IsBindedNotWith(requester))
                     reason = "WRONG_BINDING";
                 else
                 {
-                    for (uint8 candidate = 0; candidate < TRADE_SLOT_TRADED_COUNT; ++candidate)
+                    uint8 const firstSlot = enchantOnly ? TRADE_SLOT_NONTRADED : 0;
+                    uint8 const endSlot = enchantOnly ? TRADE_SLOT_COUNT : TRADE_SLOT_TRADED_COUNT;
+                    for (uint8 candidate = firstSlot; candidate < endSlot; ++candidate)
                     {
                         if (!botTrade->GetItem(TradeSlots(candidate)))
                         {
@@ -8570,7 +8578,7 @@ void RunInventoryItemTradeCommand(
                         }
                     }
 
-                    if (tradeSlot >= TRADE_SLOT_TRADED_COUNT)
+                    if (tradeSlot >= endSlot)
                         reason = "TRADE_FULL";
                     else
                     {
