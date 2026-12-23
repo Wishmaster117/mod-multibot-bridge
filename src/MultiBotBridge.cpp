@@ -364,6 +364,11 @@ enum class BridgePayloadStatus
     Invalid
 };
 
+bool LootAdviceEnabled()
+{
+    return sConfigMgr->GetOption<bool>("MultiBotBridge.EnableLootAdvice", false);
+}
+
 bool BridgeConsoleLogsEnabled()
 {
     return sConfigMgr->GetOption<bool>("MultiBotBridge.EnableConsoleLogs", true);
@@ -496,7 +501,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kSelfStrategyCapability,
         kSelfActionCapability,
         kAltRosterCapability,
-        "LM_ADVICE_V1",
+        LootAdviceEnabled() ? "LM_ADVICE_V1" : nullptr,
         kBotLifecycleCapability,
         kBotGroupRemoveCapability,
         kBotGroupLifecycleCapability,
@@ -536,6 +541,9 @@ kQuestAcceptAllCapability,
 
     for (char const* const capability : capabilities)
     {
+        if (!capability)
+            continue;
+
         std::string const candidate = chunk.empty() ? std::string(capability) : chunk + "," + capability;
         if (IsAddonPacketWithinBudget("CAPS", candidate))
         {
@@ -21252,29 +21260,35 @@ void ClearEquipEventState(Player* player)
 // MB_R7_EVENT_EQUIP_V1_END
 // MB_INVENTORY_H1B1A_EQUIP_OBSERVE_V1_END
 
-// One read-only request per loot slot, shared by all controlled group members.
+constexpr std::chrono::milliseconds kLootAdviceCooldown{200};
+constexpr std::size_t kLootAdviceTokenLimit = 24;
+constexpr uint32 kLootAdviceMaxSlot = 255;
+constexpr int kLootUnavailable = -1;
+constexpr int kLootNoUpgrade = 0;
+constexpr int kLootMinUpgrade = 1;
+constexpr int kLootMaxUpgrade = 100;
+
+// At most one deadline per active requester. Unrelated groups never share a quota.
+std::mutex sLootAdviceMutex;
+std::map<ObjectGuid, std::chrono::steady_clock::time_point> sLootAdviceDeadlines;
+
 bool ConsumeLootAdviceBudget(Player* player)
 {
-    using Clock = std::chrono::steady_clock;
-    static std::mutex mutex;
-    static std::map<ObjectGuid, Clock::time_point> next;
-    std::lock_guard<std::mutex> guard(mutex);
-    auto const now = Clock::now();
-    if (next.size() >= 512)
-    {
-        for (auto it = next.begin(); it != next.end();)
-            if (it->second <= now)
-                it = next.erase(it);
-            else
-                ++it;
-        if (next.size() >= 512)
-            return false;
-    }
-    auto& deadline = next[player->GetGUID()];
+    std::lock_guard<std::mutex> guard(sLootAdviceMutex);
+    auto const now = std::chrono::steady_clock::now();
+    auto& deadline = sLootAdviceDeadlines[player->GetGUID()];
     if (deadline > now)
         return false;
-    deadline = now + std::chrono::milliseconds(200);
+    deadline = now + kLootAdviceCooldown;
     return true;
+}
+
+void ClearLootAdviceBudget(Player* player)
+{
+    if (!player)
+        return;
+    std::lock_guard<std::mutex> guard(sLootAdviceMutex);
+    sLootAdviceDeadlines.erase(player->GetGUID());
 }
 
 // Negative means unavailable, zero means no upgrade. Never equip or transfer here.
@@ -21282,15 +21296,15 @@ int LootUpgradeScore(Player* bot, Item* sample, LootItem const& drop)
 {
     ItemTemplate const* proto = sample->GetTemplate();
     if (bot->CanUseItem(sample) != EQUIP_ERR_OK)
-        return -1;
+        return kLootUnavailable;
 
     ItemPosCountVec storage;
     if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, storage, drop.itemid, drop.count) != EQUIP_ERR_OK)
-        return -1;
+        return kLootUnavailable;
 
     uint8 const first = bot->FindEquipSlot(proto, NULL_SLOT, true);
     if (first >= EQUIPMENT_SLOT_END)
-        return -1;
+        return kLootUnavailable;
 
     uint8 other = NULL_SLOT;
     if (proto->InventoryType == INVTYPE_FINGER)
@@ -21301,9 +21315,13 @@ int LootUpgradeScore(Player* bot, Item* sample, LootItem const& drop)
         (proto->InventoryType == INVTYPE_2HWEAPON && bot->CanTitanGrip())))
         other = first == EQUIPMENT_SLOT_MAINHAND ? EQUIPMENT_SLOT_OFFHAND : EQUIPMENT_SLOT_MAINHAND;
 
+    // Rings, trinkets and necklaces have no class-specific armor material.
+    // CanUseItem and the per-slot CanEquipItem check still apply to them.
+    bool const accessory = proto->InventoryType == INVTYPE_FINGER ||
+        proto->InventoryType == INVTYPE_TRINKET || proto->InventoryType == INVTYPE_NECK;
     bool const preferred = proto->Class == ITEM_CLASS_WEAPON
         ? sRandomItemMgr.CanEquipWeapon(proto, bot->getClass())
-        : sRandomItemMgr.CanEquipArmor(proto, bot->getClass(), bot->GetLevel());
+        : accessory || sRandomItemMgr.CanEquipArmor(proto, bot->getClass(), bot->GetLevel());
     StatsWeightCalculator weights(bot);
     weights.SetItemSetBonus(false);
     weights.SetOverflowPenalty(false);
@@ -21313,42 +21331,56 @@ int LootUpgradeScore(Player* bot, Item* sample, LootItem const& drop)
     auto worn = [&](uint8 slot) -> float
     {
         Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        return item ? weights.CalculateItem(item->GetEntry(), item->GetInt32Value(ITEM_FIELD_RANDOM_PROPERTIES_ID)) : 0.0f;
+        if (!item)
+            return 0.0f;
+        return weights.CalculateItem(item->GetEntry(), item->GetInt32Value(ITEM_FIELD_RANDOM_PROPERTIES_ID));
     };
 
-    int best = -1;
+    float const threshold = PLAYERBOT_CONFIG(EquipUpgradeThreshold, equipUpgradeThreshold);
+    int best = kLootUnavailable;
     for (uint8 slot : {first, other})
     {
         uint16 dest = 0;
         if (slot == NULL_SLOT || bot->CanEquipItem(slot, dest, sample, true) != EQUIP_ERR_OK ||
             uint8(dest & 0xFF) != slot)
             continue;
-        best = std::max(best, 0);
+        best = std::max(best, kLootNoUpgrade);
         if (!preferred || !std::isfinite(value) || value <= 0)
             continue;
         float old = worn(slot);
         if (slot == EQUIPMENT_SLOT_MAINHAND && proto->InventoryType == INVTYPE_2HWEAPON && !bot->CanTitanGrip())
             old += worn(EQUIPMENT_SLOT_OFFHAND);
-        if (!std::isfinite(old) || value <= old || value <= old * sPlayerbotAIConfig.EquipUpgradeThreshold)
+        if (!std::isfinite(old) || value <= old || value <= old * threshold)
             continue;
-        best = std::max(best, std::clamp(int(100.0f * ((value - std::max(old, 0.0f)) / value)), 1, 100));
+        float const gain = (value - std::max(old, 0.0f)) / value;
+        int const percent = static_cast<int>(kLootMaxUpgrade * gain);
+        best = std::max(best, std::clamp(percent, kLootMinUpgrade, kLootMaxUpgrade));
     }
     return best;
 }
 
 void SendLootAdvice(Player* player, ChatMsg replyType, std::vector<std::string> const& fields)
 {
-    uint32 slot = 0, id = 0;
-    if (!player || !player->GetSession() || !player->IsInWorld() || player->IsBeingTeleported() ||
-        fields.size() != 4 || !IsValidRequestToken(fields[1]) || fields[1].size() > 24 ||
-        !TryParseUint32Field(fields[2], 1, 255, slot) ||
-        !TryParseUint32Field(fields[3], 1, std::numeric_limits<uint32>::max(), id))
+    if (!player || !player->GetSession() || fields.size() < 2 ||
+        fields[1].size() > kLootAdviceTokenLimit || !IsValidRequestToken(fields[1]))
         return;
+
+    // Always close a correlated request. A rejected request has no candidate records.
+    auto finishEmpty = [&]()
+    {
+        SendAddonPacket(player, replyType, "LM_END", fields[1] + "~0");
+    };
+
+    uint32 slot = 0, id = 0;
+    if (!LootAdviceEnabled() || !player->IsInWorld() || player->IsBeingTeleported() || fields.size() != 4 ||
+        !TryParseUint32Field(fields[2], 1, kLootAdviceMaxSlot, slot) ||
+        !TryParseUint32Field(fields[3], 1, std::numeric_limits<uint32>::max(), id))
+        return finishEmpty();
 
     Group* group = player->GetGroup();
     if (!group || group->GetLootMethod() != MASTER_LOOT || group->GetMasterLooterGuid() != player->GetGUID() ||
-        !player->GetMap() || !ConsumeLootAdviceBudget(player))
-        return;
+        !player->GetMap())
+        return finishEmpty();
 
     ObjectGuid const guid = player->GetLootGUID();
     WorldObject* source = nullptr;
@@ -21370,7 +21402,7 @@ void SendLootAdvice(Player* player, ChatMsg replyType, std::vector<std::string> 
         }
     }
     if (!loot || !source)
-        return;
+        return finishEmpty();
 
     --slot;
     QuestItem* quest = nullptr;
@@ -21379,21 +21411,24 @@ void SendLootAdvice(Player* player, ChatMsg replyType, std::vector<std::string> 
     LootItem* drop = loot->LootItemInSlot(slot, player, &quest, &freeItem, &conditional, false);
     if (!drop || drop->itemid != id || !drop->count || drop->is_looted || drop->freeforall ||
         drop->rollWinnerGUID || (!quest && !conditional && !drop->is_blocked))
-        return;
+        return finishEmpty();
     uint32 const rollSlot = quest ? uint32(loot->items.size() + quest->index) : slot;
     for (Roll const* roll : group->GetRolls())
         if (roll && roll->isValid() && roll->getTarget() == loot && roll->itemSlot == rollSlot)
-            return;
+            return finishEmpty();
 
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
     if (!proto || (proto->Class != ITEM_CLASS_ARMOR && proto->Class != ITEM_CLASS_WEAPON) ||
         proto->InventoryType == INVTYPE_NON_EQUIP)
-        return;
+        return finishEmpty();
+
+    if (!ConsumeLootAdviceBudget(player))
+        return finishEmpty();
 
     // Ownerless clone skips random generation and player update queues. Use the actual drop for stats.
     std::unique_ptr<Item> sample(Item::CreateItem(id, 1, nullptr, true));
     if (!sample)
-        return;
+        return finishEmpty();
     std::string part = fields[1];
     unsigned count = 0;
     for (auto const& member : group->GetMemberSlots())
@@ -21408,7 +21443,7 @@ void SendLootAdvice(Player* player, ChatMsg replyType, std::vector<std::string> 
 
         int const score = !bot->HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME) &&
             group->IsMasterLootCandidate(bot, source) && drop->AllowedForPlayer(bot, loot->sourceWorldObjectGUID)
-            ? LootUpgradeScore(bot, sample.get(), *drop) : -1;
+            ? LootUpgradeScore(bot, sample.get(), *drop) : kLootUnavailable;
         std::string const entry = "~" + bot->GetName() + ":" + std::to_string(score);
         if (!IsAddonPacketWithinBudget("LM_PART", part + entry))
         {
@@ -23596,6 +23631,7 @@ public:
 
     void OnPlayerBeforeLogout(Player* player) override
     {
+        ClearLootAdviceBudget(player);
         ClearEquipEventState(player);
         CancelPendingWarlockStoneSwitch(player, "STONE_LOGOUT", false);
         CancelPendingOrdinaryWarlockStoneSwitchesForPlayer(player, "STONE_LOGOUT", false);
