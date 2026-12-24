@@ -10,3 +10,8 @@ MultiBotBridge.EnableConsoleLogs = 0
 # 1 = enabled (MultiBotBridge.log, 16 MiB x 4 files including rotations)
 # 0 = disabled (default)
 MultiBotBridge.EnableFileLogs = 0
+
+# Optional master loot recommendations for controlled bots.
+# 0 = disabled (default). The addon can still assign loot manually.
+# 1 = advertise LM_ADVICE_V1 and compare eligible drops with equipped items.
+MultiBotBridge.EnableLootAdvice = 0
