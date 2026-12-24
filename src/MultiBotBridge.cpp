@@ -16736,7 +16736,6 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
         factory.InitBags(false);
         factory.InitAmmo();
         factory.InitFood();
-        factory.InitReagents();
         factory.InitConsumables();
         factory.InitPotions();
         factory.InitTalentsTree(true);
@@ -16749,6 +16748,7 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
         factory.InitSpecialSpells();
         factory.InitMounts();
         factory.InitGlyphs(false);
+        factory.InitReagents();
         factory.InitKeyring();
         if (bot->GetLevel() >= PLAYERBOT_CONFIG(MinEnchantingBotLevel, minEnchantingBotLevel))
             factory.ApplyEnchantAndGemsNew();
@@ -16763,8 +16763,6 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
             factory.InitAmmo();
         if (PLAYERBOT_CONFIG(AltMaintenanceFood, altMaintenanceFood))
             factory.InitFood();
-        if (PLAYERBOT_CONFIG(AltMaintenanceReagents, altMaintenanceReagents))
-            factory.InitReagents();
         if (PLAYERBOT_CONFIG(AltMaintenanceConsumables, altMaintenanceConsumables))
             factory.InitConsumables();
         if (PLAYERBOT_CONFIG(AltMaintenancePotions, altMaintenancePotions))
@@ -16789,6 +16787,8 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
             factory.InitMounts();
         if (PLAYERBOT_CONFIG(AltMaintenanceGlyphs, altMaintenanceGlyphs))
             factory.InitGlyphs(false);
+        if (PLAYERBOT_CONFIG(AltMaintenanceReagents, altMaintenanceReagents))
+            factory.InitReagents();
         if (PLAYERBOT_CONFIG(AltMaintenanceKeyring, altMaintenanceKeyring))
             factory.InitKeyring();
         if (PLAYERBOT_CONFIG(AltMaintenanceGemsEnchants, altMaintenanceGemsEnchants) &&
