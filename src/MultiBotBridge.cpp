@@ -21499,7 +21499,7 @@ struct GatheringAlertState : DataMap::Base
     GatheringClock::time_point nextCheck{};
     GatheringClock::time_point nextReply{};
     bool replyPending = false;
-    bool pruneOnResume = false;
+    bool allowBoundaryRefresh = false;
     ChatMsg replyType = CHAT_MSG_WHISPER;
     std::map<ObjectGuid, GatheringClock::time_point> reported;
 };
@@ -21535,7 +21535,7 @@ bool SetGatheringPreferences(Player* player, ChatMsg replyType, std::string cons
     // Always apply the latest mask, even when the acknowledgement must wait.
     state.mask = static_cast<uint8>(payload.front() - '0');
     if (!state.mask)
-        state.pruneOnResume = true;
+        state.allowBoundaryRefresh = false;
     state.replyType = replyType;
     state.replyPending = true;
     FlushGatheringPreferenceReply(player, state, now);
@@ -21599,9 +21599,12 @@ void CheckGatheringAlerts(Player* player)
     auto& state = *prefs;
     if (state.replyPending)
         FlushGatheringPreferenceReply(player, state, GatheringClock::now());
-    if (!state.mask || !gatheringEnabled.load(std::memory_order_relaxed))
+
+    bool const active = state.mask && gatheringEnabled.load(std::memory_order_relaxed);
+    if (!active && state.reported.empty())
         return;
 
+    // Track context even while scans are disabled, without changing either rate limit.
     Group* group = player->GetGroup();
     ObjectGuid const groupGuid = group ? group->GetGUID() : ObjectGuid::Empty;
     if (state.group != groupGuid || state.map != player->GetMapId() || state.instance != player->GetInstanceId())
@@ -21611,8 +21614,11 @@ void CheckGatheringAlerts(Player* player)
         state.map = player->GetMapId();
         state.instance = player->GetInstanceId();
     }
-    if (!group || player->IsInCombat() || !player->IsAlive())
+    if (!active || !group || player->IsInCombat() || !player->IsAlive())
+    {
+        state.allowBoundaryRefresh = false;
         return;
+    }
 
     auto const now = GatheringClock::now();
     if (now < state.nextCheck)
@@ -21624,13 +21630,18 @@ void CheckGatheringAlerts(Player* player)
         config = gatheringSettings;
     }
     if (!config.enabled)
-        return;
-    state.nextCheck = now + std::chrono::milliseconds(config.interval);
-    if (state.pruneOnResume)
     {
-        std::erase_if(state.reported, [now](auto const& report) { return report.second <= now; });
-        state.pruneOnResume = false;
+        state.allowBoundaryRefresh = false;
+        return;
     }
+
+    // At equal intervals a continuously visible node expires exactly at the next scheduled scan.
+    // Permit tick jitter only on that scan, never after a pause or a missed interval.
+    auto const scheduled = state.nextCheck;
+    auto const interval = std::chrono::milliseconds(config.interval);
+    bool const continuous = state.allowBoundaryRefresh && now < scheduled + interval;
+    state.nextCheck = now + interval;
+    state.allowBoundaryRefresh = config.interval == config.expiry;
     auto const expiry = now + std::chrono::milliseconds(config.expiry);
     SkillType profession = SKILL_NONE;
     PlayerbotMgr* const manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
@@ -21674,8 +21685,12 @@ void CheckGatheringAlerts(Player* player)
                 continue;
             if (auto it = state.reported.find(guid); it != state.reported.end())
             {
-                it->second = expiry;
-                continue;
+                if (it->second > now || (continuous && it->second == scheduled))
+                {
+                    it->second = expiry;
+                    continue;
+                }
+                state.reported.erase(it);
             }
             // Resource tracking can spot nodes behind terrain; actual gathering still requires LOS.
             if (!bot->CanSeeOrDetect(node, false, true))
@@ -23926,6 +23941,9 @@ public:
 
     void OnPlayerMapChanged(Player* player) override
     {
+        if (player)
+            if (auto* state = player->CustomData.Get<GatheringAlertState>(gatheringKey))
+                state->reported.clear();
         ClearEquipEventState(player);
         CancelPendingWarlockStoneSwitch(player, "STONE_MAP_CHANGED", true);
         CancelPendingOrdinaryWarlockStoneSwitchesForPlayer(player, "STONE_MAP_CHANGED", true);
