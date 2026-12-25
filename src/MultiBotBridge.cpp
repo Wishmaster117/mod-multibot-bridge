@@ -14,6 +14,10 @@
 #include "ItemPackets.h"
 #include "ItemUsageValue.h"
 #include "LootObjectStack.h"
+#include "LootMgr.h"
+#include "StatsWeightCalculator.h"
+#include "RandomItemMgr.h"
+#include <memory>
 #include "Log.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
@@ -276,15 +280,15 @@ char const* const kEquipObserveCapability = "EQUIP_OBSERVE_V1";
 char const* const kEquipEventsCapability = "EQUIP_EVENTS_V1";
 char const* const kInventoryExactCapability = "INVENTORY_EXACT_V1";
 char const* const kInventoryItemMoveCapability = "ITEM_MOVE_V1";
-char const* const kInventoryItemTradeCapability = "ITEM_TRADE_V1";
+char const* const kInventoryItemTradeCapability = "ITEM_TRADE_V2";
 char const* const kInventoryItemDepositExactCapability = "ITEM_DEPOSIT_EXACT_V1";
 char const* const kInventoryItemEquipCapability = "ITEM_EQUIP_V1";
 char const* const kInventoryItemUnequipCapability = "ITEM_UNEQUIP_V1";
 char const* const kInventoryItemDestroyCapability = "ITEM_DESTROY_V1";
 char const* const kInventoryItemUseCapability = "ITEM_USE_V1";
-char const* const kInventoryItemSellCapability = "ITEM_SELL_SINGLE_V1";
+char const* const kInventoryItemSellCapability = "ITEM_SELL_SINGLE_V2";
 char const* const kVendorBuybackCapability = "VENDOR_BUYBACK_V1";
-char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V1";
+char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V2";
 char const* const kInventoryOpenCapability = "INVENTORY_OPEN_V1";
 char const* const kLootRuleItemCapability = "LOOT_RULE_ITEM_V1";
 char const* const kQuestAbandonCapability = "QUEST_ABANDON_V1";
@@ -360,6 +364,11 @@ enum class BridgePayloadStatus
     Invalid
 };
 
+bool LootAdviceEnabled()
+{
+    return sConfigMgr->GetOption<bool>("MultiBotBridge.EnableLootAdvice", false);
+}
+
 bool BridgeConsoleLogsEnabled()
 {
     return sConfigMgr->GetOption<bool>("MultiBotBridge.EnableConsoleLogs", true);
@@ -381,9 +390,9 @@ bool SendStateAddonPacket(Player* player, ChatMsg chatType, std::string const& o
 bool SendProtocolError(Player* player, ChatMsg chatType, std::string const& opcode, std::string const& requestType, std::string const& token, std::string const& reason);
 void SendOutfitPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
 bool SendOutfitFramedPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo);
 void RunInventoryItemMoveCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount, uint8 dstBag, uint8 dstSlot, uint32 dstItemId, uint32 dstCount);
-void RunInventoryItemTradeCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
+void RunInventoryItemTradeCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount, std::string const& expectedGuid);
 void RunInventoryItemDepositExactCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
 void RunLootRuleItemCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& actionValue, uint32 itemId);
 void SendTrainerPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
@@ -468,6 +477,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kEquipObserveCapability,
         kEquipEventsCapability,
         kInventoryExactCapability,
+        "INVENTORY_V2",
         kInventoryItemMoveCapability,
         kInventoryItemTradeCapability,
         kInventoryItemDepositExactCapability,
@@ -492,6 +502,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kSelfStrategyCapability,
         kSelfActionCapability,
         kAltRosterCapability,
+        LootAdviceEnabled() ? "LM_ADVICE_V1" : nullptr,
         kBotLifecycleCapability,
         kBotGroupRemoveCapability,
         kBotGroupLifecycleCapability,
@@ -531,6 +542,9 @@ kQuestAcceptAllCapability,
 
     for (char const* const capability : capabilities)
     {
+        if (!capability)
+            continue;
+
         std::string const candidate = chunk.empty() ? std::string(capability) : chunk + "," + capability;
         if (IsAddonPacketWithinBudget("CAPS", candidate))
         {
@@ -4453,6 +4467,13 @@ InventoryItemMovePositionState ReadInventoryItemMovePositionState(Player* bot, u
     return state;
 }
 
+bool IsInventoryGuidCounter(std::string const& guid)
+{
+    return !guid.empty() && guid.size() <= 20 && guid.front() != '0' &&
+        guid.find_first_not_of("0123456789") == std::string::npos &&
+        (guid.size() < 20 || guid <= "18446744073709551615");
+}
+
 bool InventoryItemMoveStateMatchesExpected(InventoryItemMovePositionState const& state, uint32 itemId, uint32 count)
 {
     if (itemId == 0 || count == 0)
@@ -4494,7 +4515,7 @@ void SendInventoryExactBagPacket(
     SendAddonPacket(requester, replyType, "INV_BAG", payload.str());
 }
 
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo)
 {
     std::string const trimmedBotName = Trim(botName);
     Player* const bot = FindAuthorizedLocalInventoryBot(requester, trimmedBotName);
@@ -4568,6 +4589,7 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
         0);
 
     std::vector<Item*> const items = botAI->GetInventoryItems();
+    uint32 itemCount = 0;
     for (Item* const item : items)
     {
         if (!item)
@@ -4585,7 +4607,33 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
                 << kFieldSeparator << proto->ItemId
                 << kFieldSeparator << item->GetCount()
                 << kFieldSeparator << (item->IsSoulBound() ? 1 : 0);
+        if (versionTwo)
+        {
+            // Keep the item counter as decimal text on the Lua side, never a double.
+            payload << kFieldSeparator << static_cast<uint64>(item->GetGUID().GetCounter())
+                    << kFieldSeparator << static_cast<uint32>(proto->Class)
+                    << kFieldSeparator << static_cast<uint32>(proto->Quality)
+                    << kFieldSeparator << (proto->Class == ITEM_CLASS_KEY ? 1 : 0);
+            if (!IsAddonPacketWithinBudget("INV_ITEM_LOC", payload.str()))
+                break; // The count mismatch below rejects this snapshot.
+        }
         SendAddonPacket(requester, replyType, "INV_ITEM_LOC", payload.str());
+        ++itemCount;
+    }
+
+    if (versionTwo)
+    {
+        // Bag records include the backpack, each equipped bag slot and the keyring.
+        if (itemCount != items.size())
+            SendAddonPacket(requester, replyType, "INV_EXACT_ERROR", prefixPayload + std::string(1, kFieldSeparator) + "INCOMPLETE");
+        else
+        {
+            std::ostringstream totals;
+            totals << prefixPayload << kFieldSeparator << bot->GetMoney()
+                   << kFieldSeparator << (2 + INVENTORY_SLOT_BAG_END - INVENTORY_SLOT_BAG_START)
+                   << kFieldSeparator << itemCount;
+            SendAddonPacket(requester, replyType, "INV_TOTALS", totals.str());
+        }
     }
 
     SendAddonPacket(requester, replyType, "INV_EXACT_END", bot->GetName() + std::string(1, kFieldSeparator) + requestToken);
@@ -5328,6 +5376,14 @@ void RunTrainerLearnCommand(Player* requester, ChatMsg replyType, std::string co
     if (!bot)
     {
         SendTrainerLearnResult(requester, replyType, effectiveBotName, token, expectedTrainerEntry, spellIdValue, false, "NO_BOT", 0, 0);
+        return;
+    }
+
+    PlayerbotAI* const botAI = GetBotAI(bot);
+    if (!botAI || !botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
+    {
+        SendTrainerLearnResult(requester, replyType, effectiveBotName, token, expectedTrainerEntry, spellIdValue, false, "FORBIDDEN", 0, 0);
         return;
     }
 
@@ -6346,6 +6402,76 @@ void CollectBridgeSellGreyCandidate(PlayerbotAI* botAI, Item* item, std::vector<
         itemGuids.push_back(item->GetGUID());
 }
 
+// Sell one entire stack through the native handler. A disappearing stack alone
+// does not prove payment: the core puts it in buyback before ModifyMoney().
+bool SellVerifiedInventoryStack(Player* bot, PlayerbotAI* botAI, Creature* vendor, Item* item, std::string& reason)
+{
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return false;
+    }
+
+    ItemTemplate const* proto = item->GetTemplate();
+    if (!proto || !proto->SellPrice || !item->GetCount())
+    {
+        reason = "FAILED";
+        return false;
+    }
+
+    uint32 const before = bot->GetMoney();
+    uint32 const count = item->GetCount();
+    uint64 const upperBalance = static_cast<uint64>(before) + static_cast<uint64>(proto->SellPrice) * count;
+    uint32 const trialCap = sWorld->getIntConfig(CONFIG_TRIAL_MONEY_CAP);
+    if (upperBalance >= MAX_MONEY_AMOUNT ||
+        (trialCap && bot->GetSession()->IsTrialAccount() && upperBalance > trialCap))
+    {
+        reason = "MONEY_LIMIT";
+        return false;
+    }
+
+    ObjectGuid const guid = item->GetGUID();
+    uint8 const bag = item->GetBagSlot();
+    uint8 const slot = item->GetSlot();
+    bool const fixedGold = botAI->HasCheat(BotCheatMask::gold);
+    WorldPacket packet(CMSG_SELL_ITEM);
+    packet << vendor->GetGUID() << guid << count;
+    WorldPackets::Item::SellItem sellPacket(std::move(packet));
+    sellPacket.Read();
+    bot->GetSession()->HandleSellItemOpcode(sellPacket);
+
+    // Never dereference the original item after the handler.
+    uint32 const after = bot->GetMoney();
+    Item* const remaining = bot->GetItemByPos(bag, slot);
+    if (remaining && remaining->GetGUID() == guid && remaining->GetCount() == count && after == before)
+    {
+        reason = "FAILED";
+        return false;
+    }
+
+    // Playerbots intentionally keeps a fixed balance in gold cheat mode.
+    if (fixedGold && after > before)
+        bot->SetMoney(before);
+
+    // Durability can reduce the actual price. Read it from this instance,
+    // not from a different stack with the same template.
+    for (uint32 index = BUYBACK_SLOT_START; index < BUYBACK_SLOT_END; ++index)
+    {
+        Item* const entry = bot->GetItemFromBuyBackSlot(index);
+        if (!entry || entry->GetGUID() != guid)
+            continue;
+
+        uint32 const price = bot->GetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + index - BUYBACK_SLOT_START);
+        if (!remaining && entry->GetCount() == count && after > before && after - before == price)
+            return true;
+        break;
+    }
+
+    // Do not retry, refund or recreate an item after an uncertain mutation.
+    reason = "SALE_UNVERIFIED";
+    return false;
+}
+
 uint32 SellGreyBagItems(Player* bot, std::string& reason)
 {
     if (!bot || !bot->GetSession())
@@ -6406,25 +6532,10 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         if (!IsBridgeSellGreyCandidate(botAI, item))
             continue;
 
-        uint32 const itemId = item->GetEntry();
-        uint32 const before = bot->GetItemCount(itemId, false);
-        uint32 const moneyBefore = bot->GetMoney();
-
-        WorldPacket packet(CMSG_SELL_ITEM);
-        packet << vendor->GetGUID() << itemGuid << uint32(0);
-
-        WorldPackets::Item::SellItem sellPacket(std::move(packet));
-        sellPacket.Read();
-        bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-        // Match Playerbots SellAction semantics when the gold cheat is active,
-        // without calling SellAction/TellMaster and therefore without chat spam.
-        if (botAI->HasCheat(BotCheatMask::gold))
-            bot->SetMoney(moneyBefore);
-
-        uint32 const after = bot->GetItemCount(itemId, false);
-        if (before > after)
-            sold += before - after;
+        uint32 const count = item->GetCount();
+        if (!SellVerifiedInventoryStack(bot, botAI, vendor, item, reason))
+            return sold; // Keep the confirmed count and report the interruption.
+        sold += count;
     }
 
     // Match native bulk-sale consolidation only after a confirmed sale outside trade.
@@ -6862,23 +6973,10 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         if (!IsBridgeSellVendorCandidate(bot, botAI, item, protectedCraftItemIds))
             continue;
 
-        uint32 const itemId = item->GetEntry();
-        uint32 const before = bot->GetItemCount(itemId, false);
-        uint32 const moneyBefore = bot->GetMoney();
-
-        WorldPacket packet(CMSG_SELL_ITEM);
-        packet << vendor->GetGUID() << itemGuid << uint32(0);
-
-        WorldPackets::Item::SellItem sellPacket(std::move(packet));
-        sellPacket.Read();
-        bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-        if (botAI->HasCheat(BotCheatMask::gold))
-            bot->SetMoney(moneyBefore);
-
-        uint32 const after = bot->GetItemCount(itemId, false);
-        if (before > after)
-            sold += before - after;
+        uint32 const count = item->GetCount();
+        if (!SellVerifiedInventoryStack(bot, botAI, vendor, item, reason))
+            return sold; // Keep the confirmed count and report the interruption.
+        sold += count;
     }
 
     // Match native bulk-sale consolidation only after a confirmed sale outside trade.
@@ -8415,7 +8513,8 @@ void RunInventoryItemTradeCommand(
     uint8 srcBag,
     uint8 srcSlot,
     uint32 srcItemId,
-    uint32 srcCount)
+    uint32 srcCount,
+    std::string const& expectedGuid)
 {
     std::string const trimmedBotName = Trim(botName);
     std::string const token = Trim(requestToken);
@@ -8453,13 +8552,20 @@ void RunInventoryItemTradeCommand(
             InventoryItemMovePositionState const sourceState =
                 ReadInventoryItemMovePositionState(bot, srcBag, srcSlot);
 
-            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount))
+            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount) ||
+                std::to_string(sourceState.guidCounter) != expectedGuid)
                 reason = "SOURCE_STALE";
             else
             {
                 Item* const sourceItem = bot->GetItemByPos(srcBag, srcSlot);
                 TradeData* const botTrade = bot->GetTradeData();
                 TradeData* const requesterTrade = requester->GetTradeData();
+
+                // Soulbound gear goes in the "will not be traded" slot, where the requester can enchant it.
+                bool const enchantOnly = sourceItem && sourceItem->IsSoulBound() &&
+                    (sourceItem->GetTemplate()->Class == ITEM_CLASS_WEAPON ||
+                    sourceItem->GetTemplate()->Class == ITEM_CLASS_ARMOR) &&
+                    (!sourceItem->CanBeTraded(false, true) || sourceItem->IsBindedNotWith(requester));
 
                 if (!sourceItem)
                     reason = "SOURCE_STALE";
@@ -8469,13 +8575,15 @@ void RunInventoryItemTradeCommand(
                     reason = "WRONG_TRADER";
                 else if (botTrade->HasItem(sourceItem->GetGUID()))
                     reason = "ALREADY_IN_TRADE";
-                else if (!sourceItem->CanBeTraded(false, true))
+                else if (!enchantOnly && !sourceItem->CanBeTraded(false, true))
                     reason = "NOT_TRADABLE";
-                else if (sourceItem->IsBindedNotWith(requester))
+                else if (!enchantOnly && sourceItem->IsBindedNotWith(requester))
                     reason = "WRONG_BINDING";
                 else
                 {
-                    for (uint8 candidate = 0; candidate < TRADE_SLOT_TRADED_COUNT; ++candidate)
+                    uint8 const firstSlot = enchantOnly ? TRADE_SLOT_NONTRADED : 0;
+                    uint8 const endSlot = enchantOnly ? TRADE_SLOT_COUNT : TRADE_SLOT_TRADED_COUNT;
+                    for (uint8 candidate = firstSlot; candidate < endSlot; ++candidate)
                     {
                         if (!botTrade->GetItem(TradeSlots(candidate)))
                         {
@@ -8484,7 +8592,7 @@ void RunInventoryItemTradeCommand(
                         }
                     }
 
-                    if (tradeSlot >= TRADE_SLOT_TRADED_COUNT)
+                    if (tradeSlot >= endSlot)
                         reason = "TRADE_FULL";
                     else
                     {
@@ -8499,7 +8607,8 @@ void RunInventoryItemTradeCommand(
                             updatedBotTrade->GetTrader() == requester ?
                             updatedBotTrade->GetItem(TradeSlots(tradeSlot)) : nullptr;
 
-                        added = tradedItem && tradedItem->GetGUID() == sourceGuid;
+                        added = tradedItem && tradedItem->GetGUID() == sourceGuid &&
+                            tradedItem->GetCount() == srcCount;
                         reason = added ? "OK" : "TRADE_REJECTED";
                     }
                 }
@@ -8982,7 +9091,8 @@ void RunInventoryItemSellCommand(
     uint8 srcBag,
     uint8 srcSlot,
     uint32 srcItemId,
-    uint32 srcCount)
+    uint32 srcCount,
+    std::string const& expectedGuid)
 {
     std::string const trimmedBotName = Trim(botName);
     std::string const token = Trim(requestToken);
@@ -9012,6 +9122,8 @@ void RunInventoryItemSellCommand(
             reason = "BOT_NOT_IN_WORLD";
         else if (!bot->IsAlive())
             reason = "BOT_DEAD";
+        else if (bot->GetTradeData())
+            reason = "TRADE_ACTIVE";
         else if (!IsInventoryItemEquipSourcePositionAllowed(bot, srcBag, srcSlot))
             reason = "BAD_POSITION";
         else
@@ -9019,7 +9131,8 @@ void RunInventoryItemSellCommand(
             InventoryItemMovePositionState const sourceState =
                 ReadInventoryItemMovePositionState(bot, srcBag, srcSlot);
 
-            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount))
+            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount) ||
+                std::to_string(sourceState.guidCounter) != expectedGuid)
                 reason = "SOURCE_STALE";
             else
             {
@@ -9047,30 +9160,10 @@ void RunInventoryItemSellCommand(
                         Creature* const vendor = FindNearbyInteractiveVendor(bot);
                         if (!vendor)
                             reason = "VENDOR_NOT_FOUND";
-                        else
+                        else if (SellVerifiedInventoryStack(bot, botAI, vendor, sourceItem, reason))
                         {
-                            ObjectGuid const sourceGuid = sourceItem->GetGUID();
-                            uint32 const moneyBefore = bot->GetMoney();
-
-                            WorldPacket packet(CMSG_SELL_ITEM);
-                            packet << vendor->GetGUID() << sourceGuid << srcCount;
-
-                            WorldPackets::Item::SellItem sellPacket(std::move(packet));
-                            sellPacket.Read();
-                            bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-                            if (botAI->HasCheat(BotCheatMask::gold))
-                                bot->SetMoney(moneyBefore);
-
-                            Item* const sourceAfter = bot->GetItemByPos(srcBag, srcSlot);
-                            if (!sourceAfter)
-                                soldCount = srcCount;
-                            else if (sourceAfter->GetGUID() == sourceGuid &&
-                                     sourceAfter->GetEntry() == srcItemId &&
-                                     sourceAfter->GetCount() < srcCount)
-                                soldCount = srcCount - sourceAfter->GetCount();
-
-                            reason = soldCount > 0 ? "OK" : "FAILED";
+                            soldCount = srcCount;
+                            reason = "OK";
                         }
                     }
                 }
@@ -9317,7 +9410,7 @@ void SendInventoryItemActionResult(Player* requester, ChatMsg replyType,
         << kFieldSeparator << token
         << kFieldSeparator << action
         << kFieldSeparator << itemId
-        << kFieldSeparator << (moved ? "OK" : "ERR")
+        << kFieldSeparator << (moved && reason == "OK" ? "OK" : "ERR")
         << kFieldSeparator << UrlEncodeField(reason)
         << kFieldSeparator << moved;
     SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
@@ -9631,7 +9724,7 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
             reason = "BAD_ACTION";
     }
 
-    if (moved)
+    if (moved && ((action != "SELL_GREY" && action != "SELL_VENDOR") || reason.empty()))
         reason = "OK";
     else if (reason.empty())
         reason = "FAILED";
@@ -9859,6 +9952,7 @@ void RunProfessionRecipeCraftCommand(Player* requester, ChatMsg replyType, std::
 
     Player* const bot = FindBotByName(requester, trimmedBotName);
     std::string const effectiveBotName = bot ? bot->GetName() : trimmedBotName;
+    PlayerbotAI* const botAI = bot ? GetBotAI(bot) : nullptr;
 
     uint32 actualItemId = expectedItemId;
     std::string result = "OK";
@@ -9866,6 +9960,9 @@ void RunProfessionRecipeCraftCommand(Player* requester, ChatMsg replyType, std::
         result = "RATE_LIMIT";
     else if (!RegisterCraftRecipeToken(requester, token))
         result = "REPLAY";
+    else if (botAI && (!botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester)))
+        result = "FORBIDDEN";
     else
         result = ValidateProfessionRecipeCraft(bot, skillId, spellId, expectedItemId, actualItemId);
 
@@ -10024,13 +10121,17 @@ bool IsAllowedPositionCommand(std::string const& command)
     return command == "disperse disable" || command.rfind("disperse set ", 0) == 0;
 }
 
-bool ApplyNativeDisperseCommand(Player* bot, std::string const& command)
+bool ApplyNativeDisperseCommand(Player* requester, Player* bot, std::string const& command)
 {
-    if (!bot)
+    if (!requester || !bot)
         return false;
 
     PlayerbotAI* const ai = sPlayerbotsMgr.GetPlayerbotAI(bot);
     if (!ai || !ai->GetAiObjectContext())
+        return false;
+
+    if (!ai->GetSecurity() ||
+        !ai->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
         return false;
 
     float distance = 0.0f;
@@ -16636,7 +16737,6 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
         factory.InitBags(false);
         factory.InitAmmo();
         factory.InitFood();
-        factory.InitReagents();
         factory.InitConsumables();
         factory.InitPotions();
         factory.InitTalentsTree(true);
@@ -16649,6 +16749,7 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
         factory.InitSpecialSpells();
         factory.InitMounts();
         factory.InitGlyphs(false);
+        factory.InitReagents();
         factory.InitKeyring();
         if (bot->GetLevel() >= PLAYERBOT_CONFIG(MinEnchantingBotLevel, minEnchantingBotLevel))
             factory.ApplyEnchantAndGemsNew();
@@ -16663,8 +16764,6 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
             factory.InitAmmo();
         if (PLAYERBOT_CONFIG(AltMaintenanceFood, altMaintenanceFood))
             factory.InitFood();
-        if (PLAYERBOT_CONFIG(AltMaintenanceReagents, altMaintenanceReagents))
-            factory.InitReagents();
         if (PLAYERBOT_CONFIG(AltMaintenanceConsumables, altMaintenanceConsumables))
             factory.InitConsumables();
         if (PLAYERBOT_CONFIG(AltMaintenancePotions, altMaintenancePotions))
@@ -16689,6 +16788,8 @@ bool ApplyMaintenanceToBot(Player* bot, PlayerbotAI* botAI, std::string& reason)
             factory.InitMounts();
         if (PLAYERBOT_CONFIG(AltMaintenanceGlyphs, altMaintenanceGlyphs))
             factory.InitGlyphs(false);
+        if (PLAYERBOT_CONFIG(AltMaintenanceReagents, altMaintenanceReagents))
+            factory.InitReagents();
         if (PLAYERBOT_CONFIG(AltMaintenanceKeyring, altMaintenanceKeyring))
             factory.InitKeyring();
         if (PLAYERBOT_CONFIG(AltMaintenanceGemsEnchants, altMaintenanceGemsEnchants) &&
@@ -17192,13 +17293,14 @@ void SendFormationPackets(Player* requester, ChatMsg replyType, std::string cons
     SendAddonPacket(requester, replyType, "FORMATIONS_END", endPayload.str());
 }
 
-bool ApplyNativeFormation(Player* bot, std::string const& formation)
+bool ApplyNativeFormation(Player* requester, Player* bot, std::string const& formation)
 {
-    if (!bot || !IsAllowedFormationName(formation))
+    if (!requester || !bot || !IsAllowedFormationName(formation))
         return false;
 
     PlayerbotAI* const botAI = GetBotAI(bot);
-    if (!botAI)
+    if (!botAI || !botAI->GetSecurity() ||
+        !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
         return false;
 
     AiObjectContext* const context = botAI->GetAiObjectContext();
@@ -17257,7 +17359,7 @@ void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const
             if (!bot || bot->GetGroup() != requesterGroup)
                 continue;
 
-            if (ApplyNativeFormation(bot, formation))
+            if (ApplyNativeFormation(requester, bot, formation))
                 ++succeeded;
             else
                 ++failed;
@@ -17468,7 +17570,7 @@ void RunPositionCommand(Player* requester, ChatMsg replyType, std::string const&
             if (!BotMatchesCombatScope(requester, bot, scope, target))
                 continue;
 
-            if (ApplyNativeDisperseCommand(bot, command))
+            if (ApplyNativeDisperseCommand(requester, bot, command))
                 ++executed;
         }
     }
@@ -21159,6 +21261,204 @@ void ClearEquipEventState(Player* player)
 // MB_R7_EVENT_EQUIP_V1_END
 // MB_INVENTORY_H1B1A_EQUIP_OBSERVE_V1_END
 
+constexpr std::chrono::milliseconds kLootAdviceCooldown{200};
+constexpr std::size_t kLootAdviceTokenLimit = 24;
+constexpr uint32 kLootAdviceMaxSlot = 255;
+constexpr int kLootUnavailable = -1;
+constexpr int kLootNoUpgrade = 0;
+constexpr int kLootMinUpgrade = 1;
+constexpr int kLootMaxUpgrade = 100;
+
+// At most one deadline per active requester. Unrelated groups never share a quota.
+std::mutex sLootAdviceMutex;
+std::map<ObjectGuid, std::chrono::steady_clock::time_point> sLootAdviceDeadlines;
+
+bool ConsumeLootAdviceBudget(Player* player)
+{
+    std::lock_guard<std::mutex> guard(sLootAdviceMutex);
+    auto const now = std::chrono::steady_clock::now();
+    auto& deadline = sLootAdviceDeadlines[player->GetGUID()];
+    if (deadline > now)
+        return false;
+    deadline = now + kLootAdviceCooldown;
+    return true;
+}
+
+void ClearLootAdviceBudget(Player* player)
+{
+    if (!player)
+        return;
+    std::lock_guard<std::mutex> guard(sLootAdviceMutex);
+    sLootAdviceDeadlines.erase(player->GetGUID());
+}
+
+// Negative means unavailable, zero means no upgrade. Never equip or transfer here.
+int LootUpgradeScore(Player* bot, Item* sample, LootItem const& drop)
+{
+    ItemTemplate const* proto = sample->GetTemplate();
+    if (bot->CanUseItem(sample) != EQUIP_ERR_OK)
+        return kLootUnavailable;
+
+    ItemPosCountVec storage;
+    if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, storage, drop.itemid, drop.count) != EQUIP_ERR_OK)
+        return kLootUnavailable;
+
+    uint8 const first = bot->FindEquipSlot(proto, NULL_SLOT, true);
+    if (first >= EQUIPMENT_SLOT_END)
+        return kLootUnavailable;
+
+    uint8 other = NULL_SLOT;
+    if (proto->InventoryType == INVTYPE_FINGER)
+        other = first == EQUIPMENT_SLOT_FINGER1 ? EQUIPMENT_SLOT_FINGER2 : EQUIPMENT_SLOT_FINGER1;
+    else if (proto->InventoryType == INVTYPE_TRINKET)
+        other = first == EQUIPMENT_SLOT_TRINKET1 ? EQUIPMENT_SLOT_TRINKET2 : EQUIPMENT_SLOT_TRINKET1;
+    else if (bot->CanDualWield() && (proto->InventoryType == INVTYPE_WEAPON ||
+        (proto->InventoryType == INVTYPE_2HWEAPON && bot->CanTitanGrip())))
+        other = first == EQUIPMENT_SLOT_MAINHAND ? EQUIPMENT_SLOT_OFFHAND : EQUIPMENT_SLOT_MAINHAND;
+
+    // Rings, trinkets and necklaces have no class-specific armor material.
+    // CanUseItem and the per-slot CanEquipItem check still apply to them.
+    bool const accessory = proto->InventoryType == INVTYPE_FINGER ||
+        proto->InventoryType == INVTYPE_TRINKET || proto->InventoryType == INVTYPE_NECK;
+    bool const preferred = proto->Class == ITEM_CLASS_WEAPON
+        ? sRandomItemMgr.CanEquipWeapon(proto, bot->getClass())
+        : accessory || sRandomItemMgr.CanEquipArmor(proto, bot->getClass(), bot->GetLevel());
+    StatsWeightCalculator weights(bot);
+    weights.SetItemSetBonus(false);
+    weights.SetOverflowPenalty(false);
+    if (sRandomPlayerbotMgr.IsSpecPvp(bot->GetGUID().GetCounter(), bot->getClass()))
+        weights.SetPvpSpec(true);
+    float const value = weights.CalculateItem(drop.itemid, drop.randomPropertyId);
+    auto worn = [&](uint8 slot) -> float
+    {
+        Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!item)
+            return 0.0f;
+        return weights.CalculateItem(item->GetEntry(), item->GetInt32Value(ITEM_FIELD_RANDOM_PROPERTIES_ID));
+    };
+
+    float const threshold = PLAYERBOT_CONFIG(EquipUpgradeThreshold, equipUpgradeThreshold);
+    int best = kLootUnavailable;
+    for (uint8 slot : {first, other})
+    {
+        uint16 dest = 0;
+        if (slot == NULL_SLOT || bot->CanEquipItem(slot, dest, sample, true) != EQUIP_ERR_OK ||
+            uint8(dest & 0xFF) != slot)
+            continue;
+        best = std::max(best, kLootNoUpgrade);
+        if (!preferred || !std::isfinite(value) || value <= 0)
+            continue;
+        float old = worn(slot);
+        if (slot == EQUIPMENT_SLOT_MAINHAND && proto->InventoryType == INVTYPE_2HWEAPON && !bot->CanTitanGrip())
+            old += worn(EQUIPMENT_SLOT_OFFHAND);
+        if (!std::isfinite(old) || value <= old || value <= old * threshold)
+            continue;
+        float const gain = (value - std::max(old, 0.0f)) / value;
+        int const percent = static_cast<int>(kLootMaxUpgrade * gain);
+        best = std::max(best, std::clamp(percent, kLootMinUpgrade, kLootMaxUpgrade));
+    }
+    return best;
+}
+
+void SendLootAdvice(Player* player, ChatMsg replyType, std::vector<std::string> const& fields)
+{
+    if (!player || !player->GetSession() || fields.size() < 2 ||
+        fields[1].size() > kLootAdviceTokenLimit || !IsValidRequestToken(fields[1]))
+        return;
+
+    // Always close a correlated request. A rejected request has no candidate records.
+    auto finishEmpty = [&]()
+    {
+        SendAddonPacket(player, replyType, "LM_END", fields[1] + "~0");
+    };
+
+    uint32 slot = 0, id = 0;
+    if (!LootAdviceEnabled() || !player->IsInWorld() || player->IsBeingTeleported() || fields.size() != 4 ||
+        !TryParseUint32Field(fields[2], 1, kLootAdviceMaxSlot, slot) ||
+        !TryParseUint32Field(fields[3], 1, std::numeric_limits<uint32>::max(), id))
+        return finishEmpty();
+
+    Group* group = player->GetGroup();
+    if (!group || group->GetLootMethod() != MASTER_LOOT || group->GetMasterLooterGuid() != player->GetGUID() ||
+        !player->GetMap())
+        return finishEmpty();
+
+    ObjectGuid const guid = player->GetLootGUID();
+    WorldObject* source = nullptr;
+    Loot* loot = nullptr;
+    if (guid.IsCreatureOrVehicle())
+    {
+        if (Creature* creature = player->GetMap()->GetCreature(guid))
+        {
+            source = creature;
+            loot = &creature->loot;
+        }
+    }
+    else if (guid.IsGameObject())
+    {
+        if (GameObject* object = player->GetMap()->GetGameObject(guid))
+        {
+            source = object;
+            loot = &object->loot;
+        }
+    }
+    if (!loot || !source)
+        return finishEmpty();
+
+    --slot;
+    QuestItem* quest = nullptr;
+    QuestItem* conditional = nullptr;
+    QuestItem* freeItem = nullptr;
+    LootItem* drop = loot->LootItemInSlot(slot, player, &quest, &freeItem, &conditional, false);
+    if (!drop || drop->itemid != id || !drop->count || drop->is_looted || drop->freeforall ||
+        drop->rollWinnerGUID || (!quest && !conditional && !drop->is_blocked))
+        return finishEmpty();
+    uint32 const rollSlot = quest ? uint32(loot->items.size() + quest->index) : slot;
+    for (Roll const* roll : group->GetRolls())
+        if (roll && roll->isValid() && roll->getTarget() == loot && roll->itemSlot == rollSlot)
+            return finishEmpty();
+
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+    if (!proto || (proto->Class != ITEM_CLASS_ARMOR && proto->Class != ITEM_CLASS_WEAPON) ||
+        proto->InventoryType == INVTYPE_NON_EQUIP)
+        return finishEmpty();
+
+    if (!ConsumeLootAdviceBudget(player))
+        return finishEmpty();
+
+    // Ownerless clone skips random generation and player update queues. Use the actual drop for stats.
+    std::unique_ptr<Item> sample(Item::CreateItem(id, 1, nullptr, true));
+    if (!sample)
+        return finishEmpty();
+    std::string part = fields[1];
+    unsigned count = 0;
+    for (auto const& member : group->GetMemberSlots())
+    {
+        if (member.guid == player->GetGUID())
+            continue;
+        Player* bot = ObjectAccessor::GetPlayer(*player, member.guid);
+        if (!bot || !bot->GetSession() || !bot->IsInWorld() || bot->IsBeingTeleported() ||
+            bot->GetMap() != player->GetMap() || bot->GetGroup() != group ||
+            !IsBotMasteredByRequester(player, bot))
+            continue;
+
+        int const score = !bot->HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME) &&
+            group->IsMasterLootCandidate(bot, source) && drop->AllowedForPlayer(bot, loot->sourceWorldObjectGUID)
+            ? LootUpgradeScore(bot, sample.get(), *drop) : kLootUnavailable;
+        std::string const entry = "~" + bot->GetName() + ":" + std::to_string(score);
+        if (!IsAddonPacketWithinBudget("LM_PART", part + entry))
+        {
+            SendAddonPacket(player, replyType, "LM_PART", part);
+            part = fields[1];
+        }
+        part += entry;
+        ++count;
+    }
+    if (part != fields[1])
+        SendAddonPacket(player, replyType, "LM_PART", part);
+    SendAddonPacket(player, replyType, "LM_END", fields[1] + "~" + std::to_string(count));
+}
+
 // Party gathering alerts use Playerbots nearby objects and core gathering lock data.
 struct GatheringAlertSettings
 {
@@ -21584,6 +21884,12 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
+        if (requestType == "LM_ADVICE")
+        {
+            SendLootAdvice(player, replyType, fields);
+            return true;
+        }
+
         if (requestType == "DETAIL")
         {
             if (fields.size() != 2)
@@ -21825,7 +22131,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
-        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
+        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
             requestType == "SPELLBOOK" || requestType == "BOT_SKILLS" || requestType == "BOT_REPUTATIONS" ||
             requestType == "BOT_EMBLEMS" || requestType == "OUTFITS" || requestType == "OUTFITS_FRAMED" || requestType == "TRAINER")
         {
@@ -21841,7 +22147,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
             if (requestType == "INVENTORY")
                 SendInventorySnapshot(player, replyType, fields[1], fields[2]);
-            else if (requestType == "INVENTORY_EXACT")
+            else if (requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2")
             {
                 if (!ConsumeInventoryExactRateLimit(player))
                 {
@@ -21855,7 +22161,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                     SendAddonPacket(player, replyType, "INV_EXACT_END", prefixPayload);
                     return true;
                 }
-                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2]);
+                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2], requestType == "INVENTORY_V2");
             }
             else if (requestType == "BUYBACK")
                 SendVendorBuybackPackets(player, replyType, fields[1], fields[2]);
@@ -22752,7 +23058,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     if (requestType == "ITEM_SELL")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 7)
+        if (fields.size() != 8)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22760,6 +23066,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         if (!IsValidRequestToken(fields[2]))
             return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+        std::string const& guid = fields[7];
+        if (!IsInventoryGuidCounter(guid))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
 
         uint32 srcBag = 0;
         uint32 srcSlot = 0;
@@ -22775,7 +23085,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         RunInventoryItemSellCommand(
             player, replyType, fields[1], fields[2],
-            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount);
+            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount, guid);
         return true;
     }
 
@@ -22919,7 +23229,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     if (requestType == "ITEM_TRADE")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 7)
+        if (fields.size() != 8)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22927,6 +23237,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         if (!IsValidRequestToken(fields[2]))
             return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+        std::string const& guid = fields[7];
+        if (!IsInventoryGuidCounter(guid))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
 
         uint32 srcBag = 0;
         uint32 srcSlot = 0;
@@ -22942,14 +23256,14 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         RunInventoryItemTradeCommand(
             player, replyType, fields[1], fields[2],
-            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount);
+            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount, guid);
         return true;
     }
 
     if (requestType == "ITEM_ACTION")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 6)
+        if (fields.size() != 6 && fields.size() != 7)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22964,7 +23278,15 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
         uint32 itemId = 0;
         uint32 count = 0;
         std::string const itemAction = ToUpper(fields[3]);
-        if (itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR" || itemAction == "OPEN_ITEMS")
+        // V2 callers can distinguish partial sales from a complete failure.
+        // Reject unversioned sales before the first inventory mutation.
+        bool const bulkSale = itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR";
+        if (fields.size() != (bulkSale ? 7u : 6u))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+        if (bulkSale && fields[6] != "V2")
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_ACTION");
+
+        if (bulkSale || itemAction == "OPEN_ITEMS")
         {
             if (fields[4] != "0" || fields[5] != "0")
                 return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
@@ -23553,6 +23875,7 @@ public:
 
     void OnPlayerBeforeLogout(Player* player) override
     {
+        ClearLootAdviceBudget(player);
         ClearEquipEventState(player);
         if (player)
             player->CustomData.Erase(gatheringKey);
