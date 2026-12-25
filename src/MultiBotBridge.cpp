@@ -21517,6 +21517,12 @@ public:
 };
 
 using GatheringClock = std::chrono::steady_clock;
+struct GatheringReport
+{
+    GatheringClock::time_point ExpiresAt;
+    uint64 LastSeenScan;
+};
+
 struct GatheringAlertState : DataMap::Base
 {
     uint8 Mask = 0; // bit 0 mining, bit 1 herbalism
@@ -21526,9 +21532,10 @@ struct GatheringAlertState : DataMap::Base
     GatheringClock::time_point NextCheck{};
     GatheringClock::time_point NextReply{};
     bool ReplyPending = false;
-    bool AllowBoundaryRefresh = false;
+    bool ScanInterrupted = false;
+    uint64 ScanId = 0;
     ChatMsg ReplyType = CHAT_MSG_WHISPER;
-    std::map<ObjectGuid, GatheringClock::time_point> Reported;
+    std::map<ObjectGuid, GatheringReport> Reported;
 };
 
 std::string const gatheringKey = "MultiBotBridge.Gathering";
@@ -21562,7 +21569,7 @@ bool SetGatheringPreferences(Player* player, ChatMsg replyType, std::string cons
     // Always apply the latest mask, even when the acknowledgement must wait.
     state.Mask = static_cast<uint8>(payload.front() - '0');
     if (!state.Mask)
-        state.AllowBoundaryRefresh = false;
+        state.ScanInterrupted = true;
     state.ReplyType = replyType;
     state.ReplyPending = true;
     FlushGatheringPreferenceReply(player, state, now);
@@ -21617,8 +21624,7 @@ bool CanSpotGatheringNode(Player* bot, GameObject* node, bool mining, bool herbs
 
 void CheckGatheringAlerts(Player* player)
 {
-    if (!player || !player->GetSession() || player->GetSession()->IsHeadless() ||
-        !player->IsInWorld() || player->IsBeingTeleported())
+    if (!player || !player->GetSession() || player->GetSession()->IsHeadless())
         return;
 
     auto* prefs = player->CustomData.Get<GatheringAlertState>(gatheringKey);
@@ -21626,6 +21632,11 @@ void CheckGatheringAlerts(Player* player)
         return;
 
     auto& state = *prefs;
+    if (!player->IsInWorld() || player->IsBeingTeleported())
+    {
+        state.ScanInterrupted = true;
+        return;
+    }
     if (state.ReplyPending)
         FlushGatheringPreferenceReply(player, state, GatheringClock::now());
 
@@ -21646,7 +21657,7 @@ void CheckGatheringAlerts(Player* player)
     }
     if (!active || !group || player->IsInCombat() || !player->IsAlive())
     {
-        state.AllowBoundaryRefresh = false;
+        state.ScanInterrupted = true;
         return;
     }
 
@@ -21661,17 +21672,15 @@ void CheckGatheringAlerts(Player* player)
     }
     if (!config.Enabled)
     {
-        state.AllowBoundaryRefresh = false;
+        state.ScanInterrupted = true;
         return;
     }
 
-    // At equal intervals a continuously visible node expires exactly at the next scheduled scan.
-    // Permit tick jitter only on that scan, never after a pause or a missed interval.
-    auto const scheduled = state.NextCheck;
-    auto const interval = std::chrono::milliseconds(config.IntervalMs);
-    bool const continuous = state.AllowBoundaryRefresh && now < scheduled + interval;
-    state.NextCheck = now + interval;
-    state.AllowBoundaryRefresh = config.IntervalMs == config.ExpiryMs;
+    // Consecutive sightings survive scheduler delays. A real pause breaks continuity.
+    bool const uninterrupted = !state.ScanInterrupted;
+    state.ScanInterrupted = false;
+    uint64 const previousScan = state.ScanId++;
+    state.NextCheck = now + std::chrono::milliseconds(config.IntervalMs);
     auto const expiry = now + std::chrono::milliseconds(config.ExpiryMs);
     SkillType profession = SKILL_NONE;
     PlayerbotMgr* const manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
@@ -21718,9 +21727,10 @@ void CheckGatheringAlerts(Player* player)
                 continue;
             if (auto it = state.Reported.find(guid); it != state.Reported.end())
             {
-                if (it->second > now || (continuous && it->second == scheduled))
+                if (it->second.ExpiresAt > now ||
+                    (uninterrupted && it->second.LastSeenScan == previousScan))
                 {
-                    it->second = expiry;
+                    it->second = {expiry, state.ScanId};
                     continue;
                 }
                 state.Reported.erase(it);
@@ -21745,7 +21755,7 @@ void CheckGatheringAlerts(Player* player)
         }
     }
     for (auto it = state.Reported.begin(); it != state.Reported.end();)
-        if (it->second <= now)
+        if (it->second.ExpiresAt <= now)
             it = state.Reported.erase(it);
         else
             ++it;
@@ -21784,11 +21794,11 @@ void CheckGatheringAlerts(Player* player)
         auto oldest = std::min_element(state.Reported.begin(), state.Reported.end(),
             [](auto const& a, auto const& b)
             {
-                return a.second < b.second;
+                return a.second.ExpiresAt < b.second.ExpiresAt;
             });
         state.Reported.erase(oldest);
     }
-    state.Reported[best->GetGUID()] = expiry;
+    state.Reported[best->GetGUID()] = {expiry, state.ScanId};
 }
 
 bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& opcode, std::string const& payload)
