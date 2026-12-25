@@ -21725,26 +21725,35 @@ void CheckGatheringAlerts(Player* player)
             float const distance = player->GetExactDist2d(node);
             if (!std::isfinite(distance) || distance > config.Range)
                 continue;
-            if (auto it = state.Reported.find(guid); it != state.Reported.end())
-            {
-                if (it->second.ExpiresAt > now ||
-                    (uninterrupted && it->second.LastSeenScan == previousScan))
-                {
-                    it->second = {expiry, state.ScanId};
-                    continue;
-                }
-                state.Reported.erase(it);
-            }
-            // Resource tracking can spot nodes behind terrain; actual gathering still requires LOS.
-            if (!bot->CanSeeOrDetect(node, false, true))
+            auto const report = state.Reported.find(guid);
+            bool const known = report != state.Reported.end();
+            if (known && report->second.LastSeenScan == state.ScanId)
                 continue;
-            if (best && distance >= bestDistance)
+            bool const closer = !best || distance < bestDistance;
+            if (!known && !closer)
+                continue;
+
+            // Only a qualified observer can renew a report, even for a node farther than the current best.
+            if (!bot->CanSeeOrDetect(node, false, true))
                 continue;
             SkillType skill = SKILL_NONE;
             if (!CanSpotGatheringNode(bot, node, mining, herbs, skill))
                 continue;
             float x, y;
             if (!GatheringCoordinates(node, x, y))
+                continue;
+
+            if (known)
+            {
+                if (report->second.ExpiresAt > now ||
+                    (uninterrupted && report->second.LastSeenScan == previousScan))
+                {
+                    report->second = {expiry, state.ScanId};
+                    continue;
+                }
+                state.Reported.erase(report);
+            }
+            if (!closer)
                 continue;
             profession = skill;
             best = node;
