@@ -21497,23 +21497,48 @@ struct GatheringAlertState : DataMap::Base
     uint32 map = 0;
     uint32 instance = 0;
     GatheringClock::time_point nextCheck{};
+    GatheringClock::time_point nextReply{};
+    bool replyPending = false;
+    bool pruneOnResume = false;
+    ChatMsg replyType = CHAT_MSG_WHISPER;
     std::map<ObjectGuid, GatheringClock::time_point> reported;
 };
 
 std::string const gatheringKey = "MultiBotBridge.Gathering";
 
+void FlushGatheringPreferenceReply(Player* player, GatheringAlertState& state, GatheringClock::time_point now)
+{
+    if (!state.replyPending || now < state.nextReply)
+        return;
+
+    state.replyPending = false;
+    state.nextReply = now + std::chrono::milliseconds(250);
+    SendAddonPacket(player, state.replyType, "GATHERING_PREFS_ACK",
+        gatheringEnabled.load() ? std::to_string(state.mask) : "OFF");
+}
+
 bool SetGatheringPreferences(Player* player, ChatMsg replyType, std::string const& payload)
 {
+    if (!player || !player->GetSession() || player->GetSession()->IsHeadless())
+        return true;
+
+    auto& state = *player->CustomData.GetDefault<GatheringAlertState>(gatheringKey);
+    auto const now = GatheringClock::now();
     if (payload.size() != 1 || payload.front() < '0' || payload.front() > '3')
+    {
+        if (state.replyPending || now < state.nextReply)
+            return true;
+        state.nextReply = now + std::chrono::milliseconds(250);
         return SendProtocolError(player, replyType, "GATHERING_PREFS_SET", "", "", "BAD_REQUEST");
+    }
 
-    // Keep the character's opt-in through administrative config reloads.
-    if (payload == "0")
-        player->CustomData.Erase(gatheringKey);
-    else
-        player->CustomData.GetDefault<GatheringAlertState>(gatheringKey)->mask = payload.front() - '0';
-
-    SendAddonPacket(player, replyType, "GATHERING_PREFS_ACK", gatheringEnabled.load() ? payload : "OFF");
+    // Always apply the latest mask, even when the acknowledgement must wait.
+    state.mask = static_cast<uint8>(payload.front() - '0');
+    if (!state.mask)
+        state.pruneOnResume = true;
+    state.replyType = replyType;
+    state.replyPending = true;
+    FlushGatheringPreferenceReply(player, state, now);
     return true;
 }
 
@@ -21563,16 +21588,20 @@ bool CanSpotGatheringNode(Player* bot, GameObject* node, bool mining, bool herbs
 
 void CheckGatheringAlerts(Player* player)
 {
-    if (!gatheringEnabled.load(std::memory_order_relaxed) || !player || !player->GetSession() ||
-        player->GetSession()->IsHeadless() || !player->IsInWorld() || player->IsBeingTeleported())
+    if (!player || !player->GetSession() || player->GetSession()->IsHeadless() ||
+        !player->IsInWorld() || player->IsBeingTeleported())
         return;
 
-    // Player-owned state avoids shared maps, global update locks and history copies.
     auto* prefs = player->CustomData.Get<GatheringAlertState>(gatheringKey);
     if (!prefs)
         return;
 
     auto& state = *prefs;
+    if (state.replyPending)
+        FlushGatheringPreferenceReply(player, state, GatheringClock::now());
+    if (!state.mask || !gatheringEnabled.load(std::memory_order_relaxed))
+        return;
+
     Group* group = player->GetGroup();
     ObjectGuid const groupGuid = group ? group->GetGUID() : ObjectGuid::Empty;
     if (state.group != groupGuid || state.map != player->GetMapId() || state.instance != player->GetInstanceId())
@@ -21597,6 +21626,11 @@ void CheckGatheringAlerts(Player* player)
     if (!config.enabled)
         return;
     state.nextCheck = now + std::chrono::milliseconds(config.interval);
+    if (state.pruneOnResume)
+    {
+        std::erase_if(state.reported, [now](auto const& report) { return report.second <= now; });
+        state.pruneOnResume = false;
+    }
     auto const expiry = now + std::chrono::milliseconds(config.expiry);
     SkillType profession = SKILL_NONE;
     PlayerbotMgr* manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
