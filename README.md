@@ -604,7 +604,7 @@ Playerbots HEAD: 037c01418b5d01506917a3db9b44fd56ac5f965c
 
 ### Optional party gathering alerts
 
-Set `MultiBotBridge.GatheringAlerts.Enable = 1` and reload the configuration. The default is off. Players opt in under **Units → Gathering alerts** in MultiBot Chatless. Only owned, controlled party bots with the non-combat **Gather** strategy participate. No Playerbots changes are required.
+Set `MultiBotBridge.GatheringAlerts.Enable = 1` and reload the configuration. The default is off. Players opt in under **Units → Gathering alerts** in MultiBot Chatless. Personal bots, RandomBots and AddClass bots can report nodes only while in your group, under your direct control and running the non-combat **Gather** strategy. Human players and SelfBots are excluded. No Playerbots changes are required.
 
 Every two seconds by default, Bridge checks the nearby object cache for the nearest unreported eligible node. Spotting checks visibility, profession, skill and native mining tool categories without imposing interaction height or direct line of sight. Combat suspends detection. Spotting never issues movement or gather commands.
 

@@ -21633,9 +21633,7 @@ void CheckGatheringAlerts(Player* player)
     }
     auto const expiry = now + std::chrono::milliseconds(config.expiry);
     SkillType profession = SKILL_NONE;
-    PlayerbotMgr* manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
-    if (!manager)
-        return;
+    PlayerbotMgr* const manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
     GameObject* best = nullptr;
     Player* observer = nullptr;
     float bestDistance = config.range + 1.0f;
@@ -21644,13 +21642,22 @@ void CheckGatheringAlerts(Player* player)
     for (auto const& member : group->GetMemberSlots())
     {
         Player* bot = ObjectAccessor::GetPlayer(*player, member.guid);
-        if (!bot || bot == player || manager->GetPlayerBot(bot->GetGUID()) != bot ||
-            bot->GetGroup() != group || !bot->IsInWorld() || bot->IsBeingTeleported() ||
-            !bot->IsAlive() || bot->IsInCombat() || bot->GetZoneId() != player->GetZoneId() ||
-            !player->IsWithinDistInMap(bot, config.range) || sRandomPlayerbotMgr.IsRandomBot(bot))
+        if (!bot || bot == player || bot->GetGroup() != group || !bot->IsInWorld() ||
+            bot->IsBeingTeleported() || !bot->IsAlive() || bot->IsInCombat() ||
+            bot->GetZoneId() != player->GetZoneId() || !player->IsWithinDistInMap(bot, config.range) ||
+            !bot->GetSession() || !bot->GetSession()->IsHeadless())
             continue;
-        PlayerbotAI* ai = sPlayerbotsMgr.GetPlayerbotAI(bot);
-        if (!ai || ai->GetMaster() != player || !ai->HasStrategy("gather", BOT_STATE_NON_COMBAT))
+
+        PlayerbotAI* const ai = sPlayerbotsMgr.GetPlayerbotAI(bot);
+        if (!ai || ai->GetBot() != bot || ai->GetMaster() != player)
+            continue;
+
+        // Group visibility alone does not grant control. Resolve only this member's GUID.
+        bool const personal = manager && manager->GetPlayerBot(member.guid) == bot;
+        if (!personal && (sRandomPlayerbotMgr.GetPlayerBot(member.guid) != bot ||
+            (!sRandomPlayerbotMgr.IsRandomBot(bot) && !sRandomPlayerbotMgr.IsAddclassBot(bot))))
+            continue;
+        if (!ai->HasStrategy("gather", BOT_STATE_NON_COMBAT))
             continue;
         bool const herbs = (state.mask & 2) && bot->HasSkill(SKILL_HERBALISM);
         bool const mining = (state.mask & 1) && bot->HasSkill(SKILL_MINING) &&
