@@ -21647,7 +21647,7 @@ void CheckGatheringAlerts(Player* player)
     PlayerbotMgr* const manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
     GameObject* best = nullptr;
     Player* observer = nullptr;
-    float bestDistance = config.range + 1.0f;
+    float bestDistance = config.range;
     float bestX = 0, bestY = 0;
     // Scale with group size, resolving only members on this player's map.
     for (auto const& member : group->GetMemberSlots())
@@ -21683,6 +21683,9 @@ void CheckGatheringAlerts(Player* player)
                 node->getLootState() != GO_READY || node->GetGoState() != GO_STATE_READY ||
                 !bot->IsWithinDistInMap(node, config.range) || node->GetZoneId() != player->GetZoneId())
                 continue;
+            float const distance = player->GetExactDist2d(node);
+            if (!std::isfinite(distance) || distance > config.range)
+                continue;
             if (auto it = state.reported.find(guid); it != state.reported.end())
             {
                 if (it->second > now || (continuous && it->second == scheduled))
@@ -21695,8 +21698,7 @@ void CheckGatheringAlerts(Player* player)
             // Resource tracking can spot nodes behind terrain; actual gathering still requires LOS.
             if (!bot->CanSeeOrDetect(node, false, true))
                 continue;
-            float distance = player->GetExactDist2d(node);
-            if (distance >= bestDistance)
+            if (best && distance >= bestDistance)
                 continue;
             SkillType skill = SKILL_NONE;
             if (!CanSpotGatheringNode(bot, node, mining, herbs, skill))
