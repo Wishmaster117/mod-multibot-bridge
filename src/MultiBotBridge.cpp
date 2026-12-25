@@ -24,6 +24,7 @@
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "QuestDef.h"
 #include "QuestPackets.h"
 #include "CharmInfo.h"
 #include "CreatureAI.h"
@@ -6345,6 +6346,41 @@ uint32 MoveMatchingGuildBankItemsToBags(Player* requester, Player* bot, uint32 i
     return moved;
 }
 
+// Item usage can describe a token's reward instead of its active quest objective.
+// Sales remove a whole stack. Count only carried items, never banked or socketed ones.
+bool WouldSellQuestObjective(Player const* bot, Item const* item)
+{
+    if (!bot || !item)
+        return true;
+
+    uint32 const itemId = item->GetEntry();
+    uint32 required = 0;
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const questId = bot->GetQuestSlotQuestId(slot);
+        if (!questId)
+            continue;
+
+        QuestStatus const status = bot->GetQuestStatus(questId);
+        if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE)
+            continue;
+
+        Quest const* const quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+
+        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredItemId[i] == itemId)
+                required = std::max(required, quest->RequiredItemCount[i]);
+    }
+
+    if (!required)
+        return false;
+
+    uint32 const carried = bot->GetItemCount(itemId, false);
+    return carried < item->GetCount() || carried - item->GetCount() < required;
+}
+
 bool IsBridgeSellGreyCandidate(PlayerbotAI* botAI, Item* item)
 {
     if (!botAI || !item)
@@ -6372,7 +6408,7 @@ bool IsBridgeSellGreyCandidate(PlayerbotAI* botAI, Item* item)
         return false;
 
     ItemUsage const usage = context->GetValue<ItemUsage>("item usage", item->GetEntry())->Get();
-    if (usage == ITEM_USAGE_QUEST)
+    if (usage == ITEM_USAGE_QUEST || WouldSellQuestObjective(botAI->GetBot(), item))
         return false;
 
     return true;
@@ -6900,7 +6936,7 @@ bool IsBridgeSellVendorCandidate(Player* bot, PlayerbotAI* botAI, Item* item,
         return false;
 
     ItemUsage const usage = context->GetValue<ItemUsage>("item usage", item->GetEntry())->Get();
-    return usage == ITEM_USAGE_VENDOR;
+    return usage == ITEM_USAGE_VENDOR && !WouldSellQuestObjective(bot, item);
 }
 
 void CollectBridgeSellVendorCandidate(Player* bot, PlayerbotAI* botAI, Item* item,
@@ -9142,7 +9178,7 @@ void RunInventoryItemSellCommand(
                     reason = "SOURCE_STALE";
                 else if (sourceItem->IsNotEmptyBag())
                     reason = "NONEMPTY_BAG";
-                else if (itemTemplate->Class == ITEM_CLASS_QUEST)
+                else if (itemTemplate->Class == ITEM_CLASS_QUEST || WouldSellQuestObjective(bot, sourceItem))
                     reason = "QUEST_ITEM";
                 else if (itemTemplate->Class == ITEM_CLASS_KEY)
                     reason = "KEY_ITEM";
