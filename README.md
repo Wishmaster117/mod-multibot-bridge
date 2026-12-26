@@ -327,6 +327,9 @@ Supported requests:
 
 `WATCH` registers or refreshes a subscription and returns an initial quest progress snapshot. Subsequent updates are sent automatically when the bot's quest state changes.
 
+Each subscription expires 180 seconds after its last `WATCH`. Questie-335 refreshes it every 60 seconds.
+Receiving a progress update does not extend the subscription.
+
 `UNWATCH` cancels only the requesting player's matching subscription.  The token must match the latest WATCH token registered for that bot and requester. Successful cancellation does not return a snapshot.
 
 Subscriptions are also cleaned up automatically when players disconnect, leave the group, or log out.

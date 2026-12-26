@@ -13,6 +13,7 @@
 #include "Item.h"
 #include "ItemPackets.h"
 #include "ItemUsageValue.h"
+#include "LockedQueue.h"
 #include "LootObjectStack.h"
 #include "LootMgr.h"
 #include "StatsWeightCalculator.h"
@@ -80,6 +81,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1388,12 +1390,15 @@ struct QuestProgressSubscriber
 struct QuestProgressWatchState
 {
     uint32 elapsedMs = 0;
+    ObjectGuid groupGuid;
     std::string botName;
     std::vector<QuestProgressSubscriber> subscribers;
 };
 
-std::mutex gQuestProgressWatchMutex;
-std::map<uint32, QuestProgressWatchState> gQuestProgressWatches;
+// CMSG_MESSAGECHAT runs on the world thread. Keep polling there too, after map workers finish.
+std::map<ObjectGuid, QuestProgressWatchState> gQuestProgressWatches;
+std::atomic<bool> gHasQuestProgressWatches{false};
+LockedQueue<std::pair<ObjectGuid, ObjectGuid>> gQuestProgressRemovals;
 uint32 gQuestProgressPushSequence = 0;
 
 struct TalentSpecEntryData
@@ -2663,6 +2668,33 @@ void SendQuestProgressSnapshot(Player* requester, ChatMsg replyType, QuestProgre
         SendAddonPacket(requester, replyType, packet.first, packet.second);
 }
 
+// Group hooks can run on map workers. Drain departures before a new WATCH can replace an old one.
+void ApplyQuestProgressRemovals()
+{
+    std::pair<ObjectGuid, ObjectGuid> removal;
+    while (gQuestProgressRemovals.next(removal))
+    {
+        auto const& [groupGuid, playerGuid] = removal;
+        for (auto it = gQuestProgressWatches.begin(); it != gQuestProgressWatches.end();)
+        {
+            auto& watch = it->second;
+            if (!groupGuid || watch.groupGuid == groupGuid)
+            {
+                if (!playerGuid || it->first == playerGuid)
+                    watch.subscribers.clear();
+                else
+                    std::erase_if(watch.subscribers, [&](QuestProgressSubscriber const& subscriber)
+                                  { return subscriber.requesterGuid == playerGuid; });
+            }
+
+            if (watch.subscribers.empty())
+                it = gQuestProgressWatches.erase(it);
+            else
+                ++it;
+        }
+    }
+}
+
 void RegisterQuestProgressWatch(Player* requester, ChatMsg replyType, Player* bot, std::string const& requestToken)
 {
     if (!requester || !bot)
@@ -2672,13 +2704,17 @@ void RegisterQuestProgressWatch(Player* requester, ChatMsg replyType, Player* bo
     if (!botGroup || requester->GetGroup() != botGroup)
         return;
 
-    uint32 const botGuid = bot->GetGUID().GetCounter();
     uint64 const fingerprint = BuildQuestProgressFingerprint(bot);
     auto const expiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(180);
 
-    std::lock_guard<std::mutex> guard(gQuestProgressWatchMutex);
-
-    QuestProgressWatchState& watch = gQuestProgressWatches[botGuid];
+    ApplyQuestProgressRemovals();
+    gHasQuestProgressWatches = true;
+    QuestProgressWatchState& watch = gQuestProgressWatches[bot->GetGUID()];
+    if (watch.groupGuid != botGroup->GetGUID())
+    {
+        watch.subscribers.clear();
+        watch.groupGuid = botGroup->GetGUID();
+    }
     watch.botName = bot->GetName();
 
     for (QuestProgressSubscriber& subscriber : watch.subscribers)
@@ -2709,8 +2745,6 @@ void UnregisterQuestProgressWatch(Player* requester, std::string const& botName,
 
     ObjectGuid const requesterGuid = requester->GetGUID();
     std::string const normalizedName = ToLower(botName);
-
-    std::lock_guard<std::mutex> guard(gQuestProgressWatchMutex);
 
     for (auto it = gQuestProgressWatches.begin();
          it != gQuestProgressWatches.end();)
@@ -2836,96 +2870,97 @@ std::string MakeQuestProgressPushToken(Player* bot)
     return "qpp" + std::to_string(bot->GetGUID().GetCounter()) + "x" + std::to_string(gQuestProgressPushSequence);
 }
 
-void UpdateQuestProgressWatch(Player* bot, uint32 diff)
+void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch)
 {
-    if (!bot)
-        return;
-
-    std::lock_guard<std::mutex> guard(gQuestProgressWatchMutex);
-
-    uint32 const botGuid = bot->GetGUID().GetCounter();
-    auto watchItr = gQuestProgressWatches.find(botGuid);
-    if (watchItr == gQuestProgressWatches.end())
-        return;
-
-    QuestProgressWatchState& watch = watchItr->second;
-    watch.elapsedMs += diff;
-
-    if (watch.elapsedMs < kQuestProgressWatchIntervalMs)
-        return;
-
-    watch.elapsedMs = 0;
-
-    Group* const botGroup = bot->GetGroup();
-    if (!botGroup)
+    Player* const bot = ObjectAccessor::FindConnectedPlayer(botGuid);
+    if (!bot || !bot->GetSession() || !bot->GetGroup() || bot->GetGroup()->GetGUID() != watch.groupGuid ||
+        !GetBotAI(bot) || IsSelfBot(bot))
     {
-        gQuestProgressWatches.erase(watchItr);
+        watch.subscribers.clear();
         return;
     }
 
-    uint64 const fingerprint = BuildQuestProgressFingerprint(bot);
     auto const now = std::chrono::steady_clock::now();
+    QuestProgressPackets packets;
+    std::optional<uint64> fingerprint;
 
     for (auto subscriberItr = watch.subscribers.begin(); subscriberItr != watch.subscribers.end();)
     {
         Player* const requester = ObjectAccessor::FindConnectedPlayer(subscriberItr->requesterGuid);
 
-        if (now >= subscriberItr->expiresAt || !requester || requester->GetGroup() != botGroup)
+        if (now >= subscriberItr->expiresAt || !requester || !requester->GetSession() ||
+            requester->GetSession()->IsSocketClosed() || requester->GetGroup() != bot->GetGroup())
         {
             subscriberItr = watch.subscribers.erase(subscriberItr);
             continue;
         }
 
-        if (fingerprint != subscriberItr->lastFingerprint)
+        // Keep the watch during a map transfer and catch up once both players are back in world.
+        if (bot->IsInWorld() && requester->IsInWorld())
         {
-            QuestProgressPackets packets;
-
-            if (BuildQuestProgressSnapshot(bot, MakeQuestProgressPushToken(bot), packets))
+            if (!fingerprint)
+                fingerprint = BuildQuestProgressFingerprint(bot);
+            if (*fingerprint != subscriberItr->lastFingerprint)
             {
+                if (packets.empty() && !BuildQuestProgressSnapshot(bot, MakeQuestProgressPushToken(bot), packets))
+                    return;
+
                 SendQuestProgressSnapshot(requester, subscriberItr->replyType, packets);
-                subscriberItr->lastFingerprint = fingerprint;
+                subscriberItr->lastFingerprint = *fingerprint;
             }
         }
 
         ++subscriberItr;
     }
-
-    if (watch.subscribers.empty())
-        gQuestProgressWatches.erase(watchItr);
 }
 
-void RemoveQuestProgressWatchesForPlayer(Player* player)
+class QuestProgressGroupScript final : public GroupScript
 {
-    if (!player)
-        return;
+public:
+    QuestProgressGroupScript() : GroupScript("QuestProgressGroupScript") {}
 
-    ObjectGuid const playerGuid = player->GetGUID();
-    uint32 const playerLowGuid = playerGuid.GetCounter();
-
-    std::lock_guard<std::mutex> guard(gQuestProgressWatchMutex);
-
-    gQuestProgressWatches.erase(playerLowGuid);
-
-    for (auto watchItr = gQuestProgressWatches.begin(); watchItr != gQuestProgressWatches.end();)
+    void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod, ObjectGuid, char const*) override
     {
-        std::vector<QuestProgressSubscriber>& subscribers = watchItr->second.subscribers;
-
-        subscribers.erase(
-            std::remove_if(
-                subscribers.begin(),
-                subscribers.end(),
-                [&playerGuid](QuestProgressSubscriber const& subscriber)
-                {
-                    return subscriber.requesterGuid == playerGuid;
-                }),
-            subscribers.end());
-
-        if (subscribers.empty())
-            watchItr = gQuestProgressWatches.erase(watchItr);
-        else
-            ++watchItr;
+        if (gHasQuestProgressWatches)
+            gQuestProgressRemovals.add({group->GetGUID(), guid});
     }
-}
+
+    void OnDisband(Group* group) override
+    {
+        if (gHasQuestProgressWatches)
+            gQuestProgressRemovals.add({group->GetGUID(), ObjectGuid::Empty});
+    }
+};
+
+class QuestProgressWorldScript final : public WorldScript
+{
+public:
+    QuestProgressWorldScript() : WorldScript("QuestProgressWorldScript") {}
+
+    void OnUpdate(uint32 diff) override
+    {
+        if (!gHasQuestProgressWatches)
+            return;
+
+        ApplyQuestProgressRemovals();
+        for (auto it = gQuestProgressWatches.begin(); it != gQuestProgressWatches.end();)
+        {
+            auto& watch = it->second;
+            watch.elapsedMs += diff;
+            if (watch.elapsedMs >= kQuestProgressWatchIntervalMs)
+            {
+                watch.elapsedMs = 0;
+                UpdateQuestProgressWatch(it->first, watch);
+            }
+
+            if (watch.subscribers.empty())
+                it = gQuestProgressWatches.erase(it);
+            else
+                ++it;
+        }
+        gHasQuestProgressWatches = !gQuestProgressWatches.empty();
+    }
+};
 
 void AppendGameObjectUnitLines(PlayerbotAI* botAI, std::vector<std::string>& lines, std::string const& title, std::string const& valueName)
 {
@@ -24633,11 +24668,6 @@ public:
         NotifyPendingOrdinaryWarlockStoneItemCreated(player, item);
     }
 
-    void OnPlayerUpdate(Player* player, uint32 p_time) override
-    {
-        UpdateQuestProgressWatch(player, p_time);
-    }
-
     void OnPlayerAfterSetVisibleItemSlot(Player* player, uint8 slot, Item* item) override
     {
         NotifyEquipEvent(player, slot, item);
@@ -24657,7 +24687,8 @@ public:
             player->CustomData.Erase(gatheringKey);
         CancelPendingWarlockStoneSwitch(player, "STONE_LOGOUT", false);
         CancelPendingOrdinaryWarlockStoneSwitchesForPlayer(player, "STONE_LOGOUT", false);
-        RemoveQuestProgressWatchesForPlayer(player);
+        if (player && gHasQuestProgressWatches)
+            gQuestProgressRemovals.add({ObjectGuid::Empty, player->GetGUID()});
     }
 
     void OnPlayerMapChanged(Player* player) override
@@ -24699,4 +24730,6 @@ void AddSC_multibot_bridge()
     WriteBridgeFileLog("STARTUP mod-multibot-bridge loaded");
     new MultiBotBridgePlayerScript();
     new GatheringAlertConfig();
+    new QuestProgressGroupScript();
+    new QuestProgressWorldScript();
 }
