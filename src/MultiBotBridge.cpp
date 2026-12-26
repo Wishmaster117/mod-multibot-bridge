@@ -44,6 +44,10 @@
 #include "Event.h"
 #include "EventProcessor.h"
 #include "Strategy.h"
+// TravelAction.h predates GoTravel. The dedicated value header arrived with that API.
+#if __has_include("GoTravelValue.h")
+#include "TravelAction.h"
+#endif
 #include "Trigger.h"
 #include "Formations.h"
 #include "ScriptedGossip.h"
@@ -10680,6 +10684,17 @@ void RunStayOrderCommand(Player* requester, ChatMsg replyType, std::string const
 }
 // MB_FOLLOW_STAY_ORDER_V1_END
 // MB_GRIND_ORDER_V1_BEGIN
+void EndSupersededTravel(PlayerbotAI* botAI)
+{
+#if __has_include("GoTravelValue.h")
+    // Keep the new order's strategies instead of restoring the pre-trip follow state.
+    if (GoTravel::IsActive(botAI))
+        GoTravel::End(botAI, false);
+#else
+    (void)botAI;
+#endif
+}
+
 bool ApplyNativeGrindOrder(Player* requester, Player* bot)
 {
     if (!requester || !bot || !requester->IsInWorld() || !bot->IsInWorld())
@@ -10699,9 +10714,13 @@ bool ApplyNativeGrindOrder(Player* requester, Player* bot)
     if (!executed)
         return false;
 
-    return botAI->HasStrategy("grind", BOT_STATE_NON_COMBAT) &&
-        !botAI->HasStrategy("passive", BOT_STATE_NON_COMBAT) &&
-        !botAI->HasStrategy("stay", BOT_STATE_NON_COMBAT);
+    if (!botAI->HasStrategy("grind", BOT_STATE_NON_COMBAT) ||
+        botAI->HasStrategy("passive", BOT_STATE_NON_COMBAT) ||
+        botAI->HasStrategy("stay", BOT_STATE_NON_COMBAT))
+        return false;
+
+    EndSupersededTravel(botAI);
+    return true;
 }
 
 void RunGrindOrderCommand(
@@ -20080,12 +20099,20 @@ bool ApplyNativeFleeOrder(Player* requester, Player* bot)
         return false;
     }
 
+    // The native shortcut changes strategies and returns true even for an out-of-range master.
+    Player* const master = botAI->GetMaster();
+    if (!master || !master->IsInWorld() || master->IsBeingTeleported() || bot->IsBeingTeleported() ||
+        bot->GetMap() != master->GetMap() || bot->GetDistance(master) > sPlayerbotAIConfig.SightDistance)
+        return false;
+
     SetPlayerbotFeedbackRoute(botAI, requester, true);
     bool const executed = botAI->DoSpecificAction(
         "flee chat shortcut",
         Event("flee chat shortcut", "", requester),
         true);
     SetPlayerbotFeedbackRoute(botAI, requester, false);
+    if (executed)
+        EndSupersededTravel(botAI);
     return executed;
 }
 
