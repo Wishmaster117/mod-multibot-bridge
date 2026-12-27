@@ -16,6 +16,11 @@ MultiBotBridge.EnableFileLogs = 0
 # 1 = advertise LM_ADVICE_V1 and compare eligible drops with equipped items.
 MultiBotBridge.EnableLootAdvice = 0
 
+# Live quest progress for grouped bots. One-time snapshots remain available in both modes.
+# 1 = advertise QUEST_PROGRESS_PUSH_V1 and allow WATCH (default).
+# 0 = cancel active subscriptions and reject WATCH.
+MultiBotBridge.QuestProgress.Push.Enable = 1
+
 # Optional party gathering alerts (herbalism and mining). Disabled by default.
 MultiBotBridge.GatheringAlerts.Enable = 0
 MultiBotBridge.GatheringAlerts.Range = 60

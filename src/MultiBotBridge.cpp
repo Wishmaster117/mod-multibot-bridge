@@ -369,6 +369,7 @@ uint32 constexpr kMaxInventoryItemUseCount = 1000;
 uint32 constexpr kMaxInventoryItemSellCount = 1000;
 uint32 constexpr kMaxVendorBuybackCount = 1000;
 uint32 constexpr kQuestProgressWatchIntervalMs = 500;
+bool gQuestProgressPushEnabled = true;
 
 enum class BridgePayloadStatus
 {
@@ -506,7 +507,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kLootRuleItemCapability,
         kQuestAbandonCapability,
         kQuestProgressCapability,
-        kQuestProgressPushCapability,
+        gQuestProgressPushEnabled ? kQuestProgressPushCapability : nullptr,
         kQuestAbandonTargetCapability,
         kTalentApplyCapability,
         kTalentSpecApplyCapability,
@@ -2936,6 +2937,17 @@ class QuestProgressWorldScript final : public WorldScript
 {
 public:
     QuestProgressWorldScript() : WorldScript("QuestProgressWorldScript") {}
+
+    void OnAfterConfigLoad(bool /*reload*/) override
+    {
+        gQuestProgressPushEnabled = sConfigMgr->GetOption<bool>("MultiBotBridge.QuestProgress.Push.Enable", true);
+        if (!gQuestProgressPushEnabled)
+        {
+            gHasQuestProgressWatches = false;
+            gQuestProgressWatches.clear();
+            ApplyQuestProgressRemovals();
+        }
+    }
 
     void OnUpdate(uint32 diff) override
     {
@@ -22833,6 +22845,9 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
             if (!ConsumeQuestProgressRateLimit(player))
                 return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
+
+            if (watch && !gQuestProgressPushEnabled)
+                return SendProtocolError(player, replyType, normalized, requestType, token, "DISABLED");
 
             if (unwatch)
             {

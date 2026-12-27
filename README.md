@@ -319,6 +319,11 @@ These endpoints keep requester/group/bot authorization, bounded fields and resul
 
 The Bridge exposes `QUEST_PROGRESS_V1` for authoritative quest snapshots and `QUEST_PROGRESS_PUSH_V1` for live progress updates.
 
+Live updates are enabled by default. To offer snapshots only, set `MultiBotBridge.QuestProgress.Push.Enable = 0`
+in `MultiBotBridge.conf` and reload the server configuration. The Bridge cancels active subscriptions, omits
+`QUEST_PROGRESS_PUSH_V1` from `CAPS` and rejects `WATCH` with `DISABLED`. One-time GET requests remain available.
+After changing this setting, connected Questie-335 users can run `/reload` to refresh the advertised capabilities.
+
 Supported requests:
 
 - `GET~QUEST_PROGRESS~BotName~token`
