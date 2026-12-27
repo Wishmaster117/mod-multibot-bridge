@@ -317,12 +317,17 @@ These endpoints keep requester/group/bot authorization, bounded fields and resul
 
 # Quest Progress Subscriptions
 
-The Bridge exposes `QUEST_PROGRESS_V1` for authoritative quest snapshots and `QUEST_PROGRESS_PUSH_V1` for live progress updates.
+Questie-335 requests an initial snapshot through `QUEST_PROGRESS_V1` and refreshes it about every 60 seconds by default.
+**To enable live updates**, set `MultiBotBridge.QuestProgress.Push.Enable = 1` in `MultiBotBridge.conf` and reload
+the server configuration. Connected Questie-335 users can run `/reload` to pick up the new capabilities.
 
-Live updates are enabled by default. To offer snapshots only, set `MultiBotBridge.QuestProgress.Push.Enable = 0`
-in `MultiBotBridge.conf` and reload the server configuration. The Bridge cancels active subscriptions, omits
-`QUEST_PROGRESS_PUSH_V1` from `CAPS` and rejects `WATCH` with `DISABLED`. One-time GET requests remain available.
-After changing this setting, connected Questie-335 users can run `/reload` to refresh the advertised capabilities.
+With live updates disabled (the default), the Bridge omits `QUEST_PROGRESS_PUSH_V1` from `CAPS` and rejects
+`WATCH` with `DISABLED`. Disabling live updates cancels active subscriptions. One-time GET requests remain available.
+
+Group members can read the active quest log and objective counts of eligible non-selfbot Playerbots in their group,
+including bots controlled by another account. This grants no bot commands. Outside the group, GET requests require
+the usual bot access checks. For quests requiring payment, the `g` objective reports the bot's copper balance up to
+the amount required.
 
 Supported requests:
 

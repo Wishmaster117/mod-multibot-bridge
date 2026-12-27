@@ -369,7 +369,7 @@ uint32 constexpr kMaxInventoryItemUseCount = 1000;
 uint32 constexpr kMaxInventoryItemSellCount = 1000;
 uint32 constexpr kMaxVendorBuybackCount = 1000;
 uint32 constexpr kQuestProgressWatchIntervalMs = 500;
-bool gQuestProgressPushEnabled = true;
+bool gQuestProgressPushEnabled = false;
 
 enum class BridgePayloadStatus
 {
@@ -2472,6 +2472,12 @@ uint64 MixQuestProgressHash(uint64 hash, uint64 value)
     return hash;
 }
 
+uint32 GetRequiredQuestMoney(Quest const* quest)
+{
+    int64 const money = quest->GetRewOrReqMoney();
+    return money < 0 ? static_cast<uint32>(-money) : 0;
+}
+
 uint64 BuildQuestProgressFingerprint(Player* bot)
 {
     if (!bot)
@@ -2509,6 +2515,9 @@ uint64 BuildQuestProgressFingerprint(Player* bot)
         Quest const* const quest = sObjectMgr->GetQuestTemplate(questId);
         if (quest)
         {
+            if (uint32 const requiredMoney = GetRequiredQuestMoney(quest))
+                hash = MixQuestProgressHash(hash, std::min(bot->GetMoney(), requiredMoney));
+
             uint32 const factionId = quest->GetRepObjectiveFaction();
 
             if (factionId)
@@ -2628,6 +2637,11 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
             if (!AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'i', i + 1, itemId, progress.ItemCount[i], required))
                 return false;
         }
+
+        uint32 const requiredMoney = GetRequiredQuestMoney(quest);
+        if (requiredMoney && !AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'g', 1, 0,
+                                                                 bot->GetMoney(), requiredMoney))
+            return false;
 
         uint32 const requiredPlayerKills = quest->GetPlayersSlain();
 
@@ -2940,7 +2954,7 @@ public:
 
     void OnAfterConfigLoad(bool /*reload*/) override
     {
-        gQuestProgressPushEnabled = sConfigMgr->GetOption<bool>("MultiBotBridge.QuestProgress.Push.Enable", true);
+        gQuestProgressPushEnabled = sConfigMgr->GetOption<bool>("MultiBotBridge.QuestProgress.Push.Enable", false);
         if (!gQuestProgressPushEnabled)
         {
             gHasQuestProgressWatches = false;
