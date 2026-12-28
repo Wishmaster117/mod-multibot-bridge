@@ -369,6 +369,11 @@ uint32 constexpr kMaxInventoryItemUseCount = 1000;
 uint32 constexpr kMaxInventoryItemSellCount = 1000;
 uint32 constexpr kMaxVendorBuybackCount = 1000;
 uint32 constexpr kQuestProgressWatchIntervalMs = 500;
+std::chrono::seconds constexpr kQuestProgressWatchLifetime{180};
+uint64 constexpr kQuestProgressHashSeed = 1469598103934665603ULL;
+uint64 constexpr kQuestProgressHashMixConstant = 0x9e3779b97f4a7c15ULL;
+uint32 constexpr kQuestProgressHashLeftShift = 6;
+uint32 constexpr kQuestProgressHashRightShift = 2;
 bool gQuestProgressPushEnabled = false;
 
 enum class BridgePayloadStatus
@@ -440,7 +445,8 @@ void RunQuestAcceptAllCommand(Player* requester, ChatMsg replyType, std::string 
 void SendFormationPackets(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken);
 void SendBotReputationPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
 void SendBotEmblemPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
-void SendQuestProgressPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool watch);
+void SendQuestProgressPackets(Player* requester, ChatMsg replyType, std::string const& botName,
+                              std::string const& requestToken, bool watch);
 std::array<uint32, 3> BuildTalentTabPoints(Player* bot);
 uint32 GetPct(uint32 current, uint32 max);
 
@@ -1320,7 +1326,7 @@ struct QuestEntryData
 
 struct QuestProgressRateState
 {
-    std::deque<std::chrono::steady_clock::time_point> requests;
+    std::deque<std::chrono::steady_clock::time_point> Requests;
 };
 
 std::map<std::string, QuestProgressRateState> sQuestProgressRateStates;
@@ -1329,11 +1335,9 @@ void PruneQuestProgressRateState(
     QuestProgressRateState& state,
     std::chrono::steady_clock::time_point const now)
 {
-    while (!state.requests.empty() &&
-           now - state.requests.front() >= kQuestProgressRateWindow)
-    {
-        state.requests.pop_front();
-    }
+    while (!state.Requests.empty() &&
+           now - state.Requests.front() >= kQuestProgressRateWindow)
+        state.Requests.pop_front();
 }
 
 bool ConsumeQuestProgressRateLimit(Player* requester)
@@ -1355,7 +1359,7 @@ bool ConsumeQuestProgressRateLimit(Player* requester)
             {
                 PruneQuestProgressRateState(it->second, now);
 
-                if (it->second.requests.empty())
+                if (it->second.Requests.empty())
                     it = sQuestProgressRateStates.erase(it);
                 else
                     ++it;
@@ -1372,28 +1376,28 @@ bool ConsumeQuestProgressRateLimit(Player* requester)
     QuestProgressRateState& state = stateIt->second;
     PruneQuestProgressRateState(state, now);
 
-    if (state.requests.size() >= kQuestProgressRateLimit)
+    if (state.Requests.size() >= kQuestProgressRateLimit)
         return false;
 
-    state.requests.push_back(now);
+    state.Requests.push_back(now);
     return true;
 }
 
 struct QuestProgressSubscriber
 {
-    ObjectGuid requesterGuid;
-    ChatMsg replyType = CHAT_MSG_WHISPER;
-    uint64 lastFingerprint = 0;
-    std::string requestToken;
-    std::chrono::steady_clock::time_point expiresAt{};
+    ObjectGuid RequesterGuid;
+    ChatMsg ReplyType = CHAT_MSG_WHISPER;
+    uint64 LastFingerprint = 0;
+    std::string RequestToken;
+    std::chrono::steady_clock::time_point ExpiresAt{};
 };
 
 struct QuestProgressWatchState
 {
-    uint32 elapsedMs = 0;
-    ObjectGuid groupGuid;
-    std::string botName;
-    std::vector<QuestProgressSubscriber> subscribers;
+    uint32 ElapsedMs = 0;
+    ObjectGuid GroupGuid;
+    std::string BotName;
+    std::vector<QuestProgressSubscriber> Subscribers;
 };
 
 // CMSG_MESSAGECHAT runs on the world thread. Keep polling there too, after map workers finish.
@@ -2468,7 +2472,8 @@ void SendQuestPackets(Player* player, ChatMsg replyType, std::string const& mode
 
 uint64 MixQuestProgressHash(uint64 hash, uint64 value)
 {
-    hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    hash ^= value + kQuestProgressHashMixConstant + (hash << kQuestProgressHashLeftShift) +
+            (hash >> kQuestProgressHashRightShift);
     return hash;
 }
 
@@ -2483,7 +2488,7 @@ uint64 BuildQuestProgressFingerprint(Player* bot)
     if (!bot)
         return 0;
 
-    uint64 hash = 1469598103934665603ULL;
+    uint64 hash = kQuestProgressHashSeed;
     QuestStatusMap const& questStatusMap = bot->getQuestStatusMap();
 
     for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
@@ -2524,8 +2529,9 @@ uint64 BuildQuestProgressFingerprint(Player* bot)
             {
                 int32 const standing = bot->GetReputationMgr().GetReputation(factionId);
 
+                int32 const required = quest->GetRepObjectiveValue();
                 hash = MixQuestProgressHash(hash, factionId);
-                hash = MixQuestProgressHash(hash, static_cast<uint32>(standing));
+                hash = MixQuestProgressHash(hash, static_cast<uint32>(std::min(standing, required)));
             }
         }
     }
@@ -2543,7 +2549,9 @@ bool AppendQuestProgressPacket(QuestProgressPackets& packets, std::string const&
     return true;
 }
 
-bool AppendQuestProgressObjectivePacket(QuestProgressPackets& packets, std::string const& botName, std::string const& token, uint32 questId, char objectiveType, uint8 sourceSlot, uint32 objectiveId, uint32 current, uint32 required)
+bool AppendQuestProgressObjectivePacket(QuestProgressPackets& packets, std::string const& botName,
+                                        std::string const& token, uint32 questId, char objectiveType, uint8 sourceSlot,
+                                        uint32 objectiveId, uint32 current, uint32 required)
 {
     if (!required)
         return true;
@@ -2573,7 +2581,8 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
 
     QuestStatusMap const& questStatusMap = bot->getQuestStatusMap();
 
-    if (!AppendQuestProgressPacket(packets, "QUEST_PROGRESS_BEGIN", headerPayload + std::string(1, kFieldSeparator) + bot->GetGUID().ToString()))
+    if (!AppendQuestProgressPacket(packets, "QUEST_PROGRESS_BEGIN",
+                                   headerPayload + std::string(1, kFieldSeparator) + bot->GetGUID().ToString()))
         return false;
 
     for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
@@ -2622,7 +2631,8 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
                 ? static_cast<uint32>(targetId)
                 : static_cast<uint32>(-targetId);
 
-            if (!AppendQuestProgressObjectivePacket(packets, botName, token, questId, objectiveType, i + 1, objectiveId, progress.CreatureOrGOCount[i], required))
+            if (!AppendQuestProgressObjectivePacket(packets, botName, token, questId, objectiveType, i + 1, objectiveId,
+                                                    progress.CreatureOrGOCount[i], required))
                 return false;
         }
 
@@ -2634,7 +2644,8 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
             if (!itemId || !required)
                 continue;
 
-            if (!AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'i', i + 1, itemId, progress.ItemCount[i], required))
+            if (!AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'i', i + 1, itemId,
+                                                    progress.ItemCount[i], required))
                 return false;
         }
 
@@ -2645,10 +2656,13 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
 
         uint32 const requiredPlayerKills = quest->GetPlayersSlain();
 
-        if (requiredPlayerKills && !AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'p', 1, 0, progress.PlayerCount, requiredPlayerKills))
+        if (requiredPlayerKills && !AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'p', 1, 0,
+                                                                       progress.PlayerCount, requiredPlayerKills))
             return false;
 
-        if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) && !AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'e', 1, 0, progress.Explored ? 1 : 0, 1))
+        if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) &&
+            !AppendQuestProgressObjectivePacket(packets, botName, token, questId, 'e', 1, 0,
+                                                progress.Explored ? 1 : 0, 1))
             return false;
 
         uint32 const factionId = quest->GetRepObjectiveFaction();
@@ -2665,7 +2679,7 @@ bool BuildQuestProgressSnapshot(Player* bot, std::string const& token, QuestProg
                 << kFieldSeparator << 'r'
                 << kFieldSeparator << 1
                 << kFieldSeparator << factionId
-                << kFieldSeparator << standing
+                << kFieldSeparator << std::min(standing, required)
                 << kFieldSeparator << required
                 << kFieldSeparator << (standing >= required ? 1 : 0);
 
@@ -2693,16 +2707,16 @@ void ApplyQuestProgressRemovals()
         for (auto it = gQuestProgressWatches.begin(); it != gQuestProgressWatches.end();)
         {
             auto& watch = it->second;
-            if (!groupGuid || watch.groupGuid == groupGuid)
+            if (!groupGuid || watch.GroupGuid == groupGuid)
             {
                 if (!playerGuid || it->first == playerGuid)
-                    watch.subscribers.clear();
+                    watch.Subscribers.clear();
                 else
-                    std::erase_if(watch.subscribers, [&](QuestProgressSubscriber const& subscriber)
-                                  { return subscriber.requesterGuid == playerGuid; });
+                    std::erase_if(watch.Subscribers, [&](QuestProgressSubscriber const& subscriber)
+                                  { return subscriber.RequesterGuid == playerGuid; });
             }
 
-            if (watch.subscribers.empty())
+            if (watch.Subscribers.empty())
                 it = gQuestProgressWatches.erase(it);
             else
                 ++it;
@@ -2720,37 +2734,37 @@ void RegisterQuestProgressWatch(Player* requester, ChatMsg replyType, Player* bo
         return;
 
     uint64 const fingerprint = BuildQuestProgressFingerprint(bot);
-    auto const expiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    auto const expiresAt = std::chrono::steady_clock::now() + kQuestProgressWatchLifetime;
 
     ApplyQuestProgressRemovals();
     gHasQuestProgressWatches = true;
     QuestProgressWatchState& watch = gQuestProgressWatches[bot->GetGUID()];
-    if (watch.groupGuid != botGroup->GetGUID())
+    if (watch.GroupGuid != botGroup->GetGUID())
     {
-        watch.subscribers.clear();
-        watch.groupGuid = botGroup->GetGUID();
+        watch.Subscribers.clear();
+        watch.GroupGuid = botGroup->GetGUID();
     }
-    watch.botName = bot->GetName();
+    watch.BotName = bot->GetName();
 
-    for (QuestProgressSubscriber& subscriber : watch.subscribers)
+    for (QuestProgressSubscriber& subscriber : watch.Subscribers)
     {
-        if (subscriber.requesterGuid == requester->GetGUID())
+        if (subscriber.RequesterGuid == requester->GetGUID())
         {
-            subscriber.replyType = replyType;
-            subscriber.lastFingerprint = fingerprint;
-            subscriber.requestToken = requestToken;
-            subscriber.expiresAt = expiresAt;
+            subscriber.ReplyType = replyType;
+            subscriber.LastFingerprint = fingerprint;
+            subscriber.RequestToken = requestToken;
+            subscriber.ExpiresAt = expiresAt;
             return;
         }
     }
 
     QuestProgressSubscriber subscriber;
-    subscriber.requesterGuid = requester->GetGUID();
-    subscriber.replyType = replyType;
-    subscriber.lastFingerprint = fingerprint;
-    subscriber.requestToken = requestToken;
-    subscriber.expiresAt = expiresAt;
-    watch.subscribers.push_back(subscriber);
+    subscriber.RequesterGuid = requester->GetGUID();
+    subscriber.ReplyType = replyType;
+    subscriber.LastFingerprint = fingerprint;
+    subscriber.RequestToken = requestToken;
+    subscriber.ExpiresAt = expiresAt;
+    watch.Subscribers.push_back(subscriber);
 }
 
 void UnregisterQuestProgressWatch(Player* requester, std::string const& botName, std::string const& requestToken)
@@ -2766,13 +2780,13 @@ void UnregisterQuestProgressWatch(Player* requester, std::string const& botName,
     {
         QuestProgressWatchState& watch = it->second;
 
-        if (ToLower(watch.botName) != normalizedName)
+        if (ToLower(watch.BotName) != normalizedName)
         {
             ++it;
             continue;
         }
 
-        auto& subscribers = watch.subscribers;
+        auto& subscribers = watch.Subscribers;
 
         subscribers.erase(
             std::remove_if(
@@ -2780,8 +2794,8 @@ void UnregisterQuestProgressWatch(Player* requester, std::string const& botName,
                 subscribers.end(),
                 [&](QuestProgressSubscriber const& subscriber)
                 {
-                    return subscriber.requesterGuid == requesterGuid
-                        && subscriber.requestToken == requestToken;
+                    return subscriber.RequesterGuid == requesterGuid
+                        && subscriber.RequestToken == requestToken;
                 }),
             subscribers.end());
 
@@ -2818,9 +2832,7 @@ Player* FindQuestProgressBotByName(Player* requester, std::string const& botName
                 member->GetSession() &&
                 GetBotAI(member) &&
                 !IsSelfBot(member))
-            {
                 return member;
-            }
         }
     }
 
@@ -2852,7 +2864,8 @@ bool CanReadQuestProgress(Player* requester, Player* bot)
     return botAI->GetSecurity() && botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester);
 }
 
-void SendQuestProgressPackets(Player* requester, ChatMsg replyType, std::string const& botNameValue, std::string const& token, bool watch)
+void SendQuestProgressPackets(Player* requester, ChatMsg replyType, std::string const& botNameValue,
+                              std::string const& token, bool watch)
 {
     if (!requester)
         return;
@@ -2861,7 +2874,9 @@ void SendQuestProgressPackets(Player* requester, ChatMsg replyType, std::string 
 
     if (!CanReadQuestProgress(requester, bot) || (watch && !IsBotInRequesterGroup(requester, bot)))
     {
-        SendAddonPacket(requester, replyType, "QUEST_PROGRESS_END", UrlEncodeField(botNameValue) + std::string(1, kFieldSeparator) + token + std::string(1, kFieldSeparator) + "NO_BOT");
+        SendAddonPacket(requester, replyType, "QUEST_PROGRESS_END",
+                        UrlEncodeField(botNameValue) + std::string(1, kFieldSeparator) + token +
+                            std::string(1, kFieldSeparator) + "NO_BOT");
         return;
     }
 
@@ -2888,10 +2903,10 @@ std::string MakeQuestProgressPushToken(Player* bot)
 void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch)
 {
     Player* const bot = ObjectAccessor::FindConnectedPlayer(botGuid);
-    if (!bot || !bot->GetSession() || !bot->GetGroup() || bot->GetGroup()->GetGUID() != watch.groupGuid ||
+    if (!bot || !bot->GetSession() || !bot->GetGroup() || bot->GetGroup()->GetGUID() != watch.GroupGuid ||
         !GetBotAI(bot) || IsSelfBot(bot))
     {
-        watch.subscribers.clear();
+        watch.Subscribers.clear();
         return;
     }
 
@@ -2899,14 +2914,14 @@ void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch
     QuestProgressPackets packets;
     std::optional<uint64> fingerprint;
 
-    for (auto subscriberItr = watch.subscribers.begin(); subscriberItr != watch.subscribers.end();)
+    for (auto subscriberItr = watch.Subscribers.begin(); subscriberItr != watch.Subscribers.end();)
     {
-        Player* const requester = ObjectAccessor::FindConnectedPlayer(subscriberItr->requesterGuid);
+        Player* const requester = ObjectAccessor::FindConnectedPlayer(subscriberItr->RequesterGuid);
 
-        if (now >= subscriberItr->expiresAt || !requester || !requester->GetSession() ||
+        if (now >= subscriberItr->ExpiresAt || !requester || !requester->GetSession() ||
             requester->GetSession()->IsSocketClosed() || requester->GetGroup() != bot->GetGroup())
         {
-            subscriberItr = watch.subscribers.erase(subscriberItr);
+            subscriberItr = watch.Subscribers.erase(subscriberItr);
             continue;
         }
 
@@ -2915,13 +2930,13 @@ void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch
         {
             if (!fingerprint)
                 fingerprint = BuildQuestProgressFingerprint(bot);
-            if (*fingerprint != subscriberItr->lastFingerprint)
+            if (*fingerprint != subscriberItr->LastFingerprint)
             {
                 if (packets.empty() && !BuildQuestProgressSnapshot(bot, MakeQuestProgressPushToken(bot), packets))
                     return;
 
-                SendQuestProgressSnapshot(requester, subscriberItr->replyType, packets);
-                subscriberItr->lastFingerprint = *fingerprint;
+                SendQuestProgressSnapshot(requester, subscriberItr->ReplyType, packets);
+                subscriberItr->LastFingerprint = *fingerprint;
             }
         }
 
@@ -2932,7 +2947,9 @@ void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch
 class QuestProgressGroupScript final : public GroupScript
 {
 public:
-    QuestProgressGroupScript() : GroupScript("QuestProgressGroupScript") {}
+    QuestProgressGroupScript() : GroupScript("QuestProgressGroupScript")
+    {
+    }
 
     void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod, ObjectGuid, char const*) override
     {
@@ -2950,7 +2967,9 @@ public:
 class QuestProgressWorldScript final : public WorldScript
 {
 public:
-    QuestProgressWorldScript() : WorldScript("QuestProgressWorldScript") {}
+    QuestProgressWorldScript() : WorldScript("QuestProgressWorldScript")
+    {
+    }
 
     void OnAfterConfigLoad(bool /*reload*/) override
     {
@@ -2972,14 +2991,14 @@ public:
         for (auto it = gQuestProgressWatches.begin(); it != gQuestProgressWatches.end();)
         {
             auto& watch = it->second;
-            watch.elapsedMs += diff;
-            if (watch.elapsedMs >= kQuestProgressWatchIntervalMs)
+            watch.ElapsedMs += diff;
+            if (watch.ElapsedMs >= kQuestProgressWatchIntervalMs)
             {
-                watch.elapsedMs = 0;
+                watch.ElapsedMs = 0;
                 UpdateQuestProgressWatch(it->first, watch);
             }
 
-            if (watch.subscribers.empty())
+            if (watch.Subscribers.empty())
                 it = gQuestProgressWatches.erase(it);
             else
                 ++it;
