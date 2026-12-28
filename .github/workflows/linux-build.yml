@@ -1,6 +1,6 @@
 name: linux-build
 
-run-name: ${{ github.workflow }} / ${{ inputs.pr_number && format('PR #{0}', inputs.pr_number) || github.ref_name }}
+run-name: "${{ github.workflow }} / ${{ inputs.pr_number && format('PR #{0}', inputs.pr_number) || github.ref_name }}"
 
 on:
   workflow_dispatch:
