@@ -1349,7 +1349,7 @@ bool ConsumeQuestProgressRateLimit(Player* requester, bool unwatch)
     std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
     std::string const key = requester->GetName();
 
-    // A burst of GET/WATCH requests must not block cancellation of existing subscriptions.
+    // Only unmatched UNWATCH attempts use the cancellation budget.
     auto& states = unwatch ? sQuestProgressUnwatchRateStates : sQuestProgressRateStates;
     auto stateIt = states.find(key);
 
@@ -1399,12 +1399,13 @@ struct QuestProgressWatchState
 {
     uint32 ElapsedMs = 0;
     ObjectGuid GroupGuid;
-    std::string BotName;
+    ObjectGuid BotGuid;
     std::vector<QuestProgressSubscriber> Subscribers;
 };
 
 // CMSG_MESSAGECHAT runs on the world thread. Keep polling there too, after map workers finish.
-std::map<ObjectGuid, QuestProgressWatchState> gQuestProgressWatches;
+// UNWATCH supplies a name. Index by that name to avoid scanning unrelated groups before rate limiting.
+std::map<std::string, QuestProgressWatchState> gQuestProgressWatches;
 std::atomic<bool> gHasQuestProgressWatches{false};
 LockedQueue<std::pair<ObjectGuid, ObjectGuid>> gQuestProgressRemovals;
 uint32 gQuestProgressPushSequence = 0;
@@ -2712,7 +2713,7 @@ void ApplyQuestProgressRemovals()
             auto& watch = it->second;
             if (!groupGuid || watch.GroupGuid == groupGuid)
             {
-                if (!playerGuid || it->first == playerGuid)
+                if (!playerGuid || watch.BotGuid == playerGuid)
                     watch.Subscribers.clear();
                 else
                     std::erase_if(watch.Subscribers, [&](QuestProgressSubscriber const& subscriber)
@@ -2741,13 +2742,14 @@ void RegisterQuestProgressWatch(Player* requester, ChatMsg replyType, Player* bo
 
     ApplyQuestProgressRemovals();
     gHasQuestProgressWatches = true;
-    QuestProgressWatchState& watch = gQuestProgressWatches[bot->GetGUID()];
-    if (watch.GroupGuid != botGroup->GetGUID())
+    QuestProgressWatchState& watch = gQuestProgressWatches[ToLower(bot->GetName())];
+    if (watch.BotGuid != bot->GetGUID() || watch.GroupGuid != botGroup->GetGUID())
     {
         watch.Subscribers.clear();
+        watch.BotGuid = bot->GetGUID();
         watch.GroupGuid = botGroup->GetGUID();
+        watch.ElapsedMs = 0;
     }
-    watch.BotName = bot->GetName();
 
     for (QuestProgressSubscriber& subscriber : watch.Subscribers)
     {
@@ -2770,43 +2772,30 @@ void RegisterQuestProgressWatch(Player* requester, ChatMsg replyType, Player* bo
     watch.Subscribers.push_back(subscriber);
 }
 
-void UnregisterQuestProgressWatch(Player* requester, std::string const& botName, std::string const& requestToken)
+bool TryUnregisterQuestProgressWatch(Player* requester, std::string const& botName, std::string const& requestToken)
 {
     if (!requester)
-        return;
+        return false;
 
+    auto const it = gQuestProgressWatches.find(ToLower(botName));
+    if (it == gQuestProgressWatches.end())
+        return false;
+
+    auto& subscribers = it->second.Subscribers;
     ObjectGuid const requesterGuid = requester->GetGUID();
-    std::string const normalizedName = ToLower(botName);
-
-    for (auto it = gQuestProgressWatches.begin();
-         it != gQuestProgressWatches.end();)
-    {
-        QuestProgressWatchState& watch = it->second;
-
-        if (ToLower(watch.BotName) != normalizedName)
+    auto const match = std::find_if(subscribers.begin(), subscribers.end(),
+        [&](QuestProgressSubscriber const& subscriber)
         {
-            ++it;
-            continue;
-        }
+            return subscriber.RequesterGuid == requesterGuid && subscriber.RequestToken == requestToken;
+        });
+    if (match == subscribers.end())
+        return false;
 
-        auto& subscribers = watch.Subscribers;
+    subscribers.erase(match);
+    if (subscribers.empty())
+        gQuestProgressWatches.erase(it);
 
-        subscribers.erase(
-            std::remove_if(
-                subscribers.begin(),
-                subscribers.end(),
-                [&](QuestProgressSubscriber const& subscriber)
-                {
-                    return subscriber.RequesterGuid == requesterGuid
-                        && subscriber.RequestToken == requestToken;
-                }),
-            subscribers.end());
-
-        if (subscribers.empty())
-            it = gQuestProgressWatches.erase(it);
-        else
-            ++it;
-    }
+    return true;
 }
 
 Player* FindQuestProgressBotByName(Player* requester, std::string const& botName)
@@ -2903,11 +2892,11 @@ std::string MakeQuestProgressPushToken(Player* bot)
     return "qpp" + std::to_string(bot->GetGUID().GetCounter()) + "x" + std::to_string(gQuestProgressPushSequence);
 }
 
-void UpdateQuestProgressWatch(ObjectGuid botGuid, QuestProgressWatchState& watch)
+void UpdateQuestProgressWatch(std::string const& botNameKey, QuestProgressWatchState& watch)
 {
-    Player* const bot = ObjectAccessor::FindConnectedPlayer(botGuid);
+    Player* const bot = ObjectAccessor::FindConnectedPlayer(watch.BotGuid);
     if (!bot || !bot->GetSession() || !bot->GetGroup() || bot->GetGroup()->GetGUID() != watch.GroupGuid ||
-        !GetBotAI(bot) || IsSelfBot(bot))
+        !GetBotAI(bot) || IsSelfBot(bot) || ToLower(bot->GetName()) != botNameKey)
     {
         watch.Subscribers.clear();
         return;
@@ -22879,6 +22868,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                     return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_MODE");
             }
 
+            // Removing an existing subscription must work even when both rate tables are full.
+            if (unwatch && TryUnregisterQuestProgressWatch(player, fields[1], fields[2]))
+                return true;
+
             if (!ConsumeQuestProgressRateLimit(player, unwatch))
                 return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
 
@@ -22886,10 +22879,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                 return SendProtocolError(player, replyType, normalized, requestType, token, "DISABLED");
 
             if (unwatch)
-            {
-                UnregisterQuestProgressWatch(player, fields[1], fields[2]);
                 return true;
-            }
 
             SendQuestProgressPackets(player, replyType, fields[1], fields[2], watch);
             return true;
