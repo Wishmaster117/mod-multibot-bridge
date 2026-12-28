@@ -1,5 +1,7 @@
 name: windows-build
 
+run-name: ${{ github.workflow }} / ${{ inputs.pr_number && format('PR #{0}', inputs.pr_number) || github.ref_name }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,13 +13,19 @@ on:
         description: "Branche mod-playerbots"
         required: true
         default: "master"
+      pr_number:
+        description: "Numéro de PR du bridge à tester avec sa branche cible (vide = branche sélectionnée)"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.pr_number || 'branch' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   windows:
@@ -25,25 +33,82 @@ jobs:
     runs-on: windows-2022
 
     steps:
+      - name: Resolve bridge revision
+        id: bridge
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PR_NUMBER" ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
+            echo "::error::Enter a positive PR number without #."
+            exit 1
+          fi
+          for attempt in 1 2 3 4; do
+            info=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '"\(.state) \(.mergeable) \(.base.sha) \(.head.sha) \(.merge_commit_sha)"')
+            read -r state mergeable base head merge <<< "$info"
+            [[ "$state" == open && "$mergeable" == null ]] || break
+            sleep 3
+          done
+          if [[ "$state" != open || "$mergeable" != true || ! "$merge" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::PR #$PR_NUMBER has no available test merge ($state, mergeable=$mergeable)."
+            exit 1
+          fi
+          echo "ref=refs/pull/$PR_NUMBER/merge" >> "$GITHUB_OUTPUT"
+          echo "expected=$merge $base $head" >> "$GITHUB_OUTPUT"
+
       - name: Checkout AzerothCore Playerbot
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: mod-playerbots/azerothcore-wotlk
           ref: ${{ inputs.core_ref }}
           path: azerothcore
           submodules: recursive
 
       - name: Checkout mod-playerbots
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: mod-playerbots/mod-playerbots
           ref: ${{ inputs.playerbots_ref }}
           path: azerothcore/modules/mod-playerbots
 
       - name: Checkout mod-multibot-bridge
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
+          ref: ${{ steps.bridge.outputs.ref }}
           path: azerothcore/modules/mod-multibot-bridge
+
+      - name: Verify bridge revision
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.bridge.outputs.expected }}
+        run: |
+          set -euo pipefail
+          cd azerothcore/modules/mod-multibot-bridge
+          revision=$(git rev-parse HEAD)
+          if [[ -n "$EXPECTED" ]]; then
+            # Read the original parents even in a shallow checkout.
+            parents=$(git cat-file -p HEAD | awk 'NF==0 {done=1} !done && $1=="parent" {print $2}' | paste -sd ' ' -)
+            if [[ "$revision $parents" != "$EXPECTED" ]]; then
+              echo "::error::PR changed or merge ref is stale. Run the workflow again."
+              exit 1
+            fi
+            echo "Base and PR head: $parents" >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$revision" = "$GITHUB_SHA"
+          fi
+          echo "Bridge: $revision" >> "$GITHUB_STEP_SUMMARY"
+          echo "Core: $(git -C ../.. rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Playerbots: $(git -C ../mod-playerbots rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Move repo to short path
         shell: bash
