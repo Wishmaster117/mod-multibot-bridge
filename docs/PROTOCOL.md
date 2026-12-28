@@ -27,6 +27,19 @@ It always sends gathering preferences by self-whisper.
 responses with the request token. Server permissions still apply. The generic error layout is
 `ERR~opcode~requestType~token~reason`. Invalid identifying fields can be empty.
 
+## Automatic group reconnect
+
+Require `BOT_AUTO_CONNECT_V1`, `BOT_TARGET_RESOLVE_V1` and `BOT_LIFECYCLE_V1` after capability negotiation.
+
+1. Send `GET~BOT_AUTO_RESOLVE~Mira~r1`. The usual `BOT_TARGET_RESOLVE` reply returns
+   `ERR` with `NOT_ALLOWED` for ineligible targets.
+2. For an eligible offline member who is still in the group and available, use the returned GUID
+   and a fresh token, for example `RUN~BOT_AUTO_CONNECT~42~c1`. The reply uses `BOT_LIFECYCLE`
+   with action `CONNECT`. The server rechecks group membership and eligibility before login.
+
+Both requests share the existing lifecycle limits. Skip automatic reconnect when support is missing.
+Reserve `BOT_TARGET_RESOLVE` and `BOT_CONNECT` requests for explicit actions.
+
 ## Quest progress
 
 The following examples use a bot named Mira. Use the actual bot name and your own tokens.
@@ -108,6 +121,7 @@ Use the negotiated set for the current session.
 
 - `ALT_ROSTER_V1`
 - `BOT_LIFECYCLE_V1`
+- `BOT_AUTO_CONNECT_V1`
 - `BOT_GROUP_REMOVE_V1`
 - `BOT_GROUP_LIFECYCLE_V1`
 - `CREATOR_ADDCLASS_V1`

@@ -316,6 +316,7 @@ char const* const kSelfStrategyCapability = "SELF_STRATEGY_V1";
 char const* const kSelfActionCapability = "SELF_ACTION_V1";
 char const* const kAltRosterCapability = "ALT_ROSTER_V1";
 char const* const kBotLifecycleCapability = "BOT_LIFECYCLE_V1";
+char const* const kBotAutoConnectCapability = "BOT_AUTO_CONNECT_V1";
 char const* const kBotGroupRemoveCapability = "BOT_GROUP_REMOVE_V1";
 char const* const kBotGroupLifecycleCapability = "BOT_GROUP_LIFECYCLE_V1";
 char const* const kCreatorAddClassCapability = "CREATOR_ADDCLASS_V1";
@@ -527,6 +528,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kAltRosterCapability,
         LootAdviceEnabled() ? "LM_ADVICE_V1" : nullptr,
         kBotLifecycleCapability,
+        kBotAutoConnectCapability,
         kBotGroupRemoveCapability,
         kBotGroupLifecycleCapability,
         kCreatorAddClassCapability,
@@ -19141,21 +19143,35 @@ bool ResolveBotLifecycleTarget(
     return true;
 }
 
+enum class BotLifecycleScope
+{
+    Standard,
+    GroupReconnect
+};
+
 bool IsBotLifecycleControlRelationAllowed(
     Player* requester,
     PlayerbotMgr* mgr,
     ObjectGuid const& targetGuid,
-    CharacterCacheEntry const& target)
+    CharacterCacheEntry const& target,
+    BotLifecycleScope scope = BotLifecycleScope::Standard)
 {
     if (!requester || !requester->GetSession() || !mgr)
         return false;
+
+    if (scope == BotLifecycleScope::GroupReconnect)
+    {
+        Group const* group = requester->GetGroup();
+        if (!group || targetGuid == requester->GetGUID() || !group->IsMember(targetGuid))
+            return false;
+    }
 
     uint32 const masterAccountId = requester->GetSession()->GetAccountId();
     bool const sameAccount =
         PLAYERBOT_CONFIG(AllowAccountBots, allowAccountBots)
         && target.AccountId == masterAccountId;
 
-    Guild* const guild = requester->GetGuildId()
+    Guild* const guild = scope == BotLifecycleScope::Standard && requester->GetGuildId()
         ? sGuildMgr->GetGuildById(requester->GetGuildId())
         : nullptr;
     bool const sameGuild =
@@ -19365,7 +19381,8 @@ void RunBotLifecycleConnect(
     Player* requester,
     ChatMsg replyType,
     uint32 lowGuid,
-    std::string const& requestToken)
+    std::string const& requestToken,
+    BotLifecycleScope scope)
 {
     ObjectGuid targetGuid;
     CharacterCacheEntry const* target = nullptr;
@@ -19388,6 +19405,17 @@ void RunBotLifecycleConnect(
         return;
     }
 
+    // Never use a previous resolve or an existing pending login as authorization.
+    bool const autoReconnect = scope == BotLifecycleScope::GroupReconnect;
+    if (autoReconnect && !IsBotLifecycleControlRelationAllowed(
+            requester, mgr, targetGuid, *target, scope))
+    {
+        SendBotLifecycleResultPacket(
+            requester, replyType, requestToken, lowGuid, "",
+            "CONNECT", "ERR", "FORBIDDEN");
+        return;
+    }
+
     if (mgr->GetPlayerBot(targetGuid))
     {
         ClearBotLifecyclePendingConnect(requester, lowGuid);
@@ -19406,8 +19434,8 @@ void RunBotLifecycleConnect(
         return;
     }
 
-    if (!IsBotLifecycleControlRelationAllowed(
-            requester, mgr, targetGuid, *target))
+    if (!autoReconnect && !IsBotLifecycleControlRelationAllowed(
+            requester, mgr, targetGuid, *target, scope))
     {
         SendBotLifecycleResultPacket(
             requester, replyType, requestToken, lowGuid, target->Name,
@@ -20461,7 +20489,8 @@ void RunBotTargetResolveRequest(
     Player* requester,
     ChatMsg replyType,
     std::string const& requestedName,
-    std::string const& requestToken)
+    std::string const& requestToken,
+    BotLifecycleScope scope)
 {
     ObjectGuid targetGuid;
     CharacterCacheEntry const* target = nullptr;
@@ -20476,7 +20505,7 @@ void RunBotTargetResolveRequest(
 
     PlayerbotMgr* const mgr = sPlayerbotsMgr.GetPlayerbotMgr(requester);
     if (!mgr || !IsBotLifecycleControlRelationAllowed(
-            requester, mgr, targetGuid, *target))
+            requester, mgr, targetGuid, *target, scope))
     {
         SendBotTargetResolvePacket(
             requester, replyType, requestToken,
@@ -22584,7 +22613,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
-        if (requestType == "BOT_TARGET_RESOLVE")
+        if (requestType == "BOT_TARGET_RESOLVE" || requestType == "BOT_AUTO_RESOLVE")
         {
             std::string const token = GetSafeErrorToken(fields, 2);
             if (fields.size() != 3)
@@ -22613,7 +22642,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             }
 
             RunBotTargetResolveRequest(
-                player, replyType, targetName, fields[2]);
+                player, replyType, targetName, fields[2],
+                requestType == "BOT_AUTO_RESOLVE"
+                    ? BotLifecycleScope::GroupReconnect
+                    : BotLifecycleScope::Standard);
             return true;
         }
         if (requestType == "BOT_LIFECYCLE_STATE")
@@ -23098,6 +23130,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     }
 
     if (requestType == "BOT_CONNECT"
+        || requestType == "BOT_AUTO_CONNECT"
         || requestType == "BOT_DISCONNECT"
         || requestType == "BOT_DISCONNECT_GROUP")
     {
@@ -23118,8 +23151,9 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return SendProtocolError(
                 player, replyType, normalized, requestType, "", "BAD_TOKEN");
 
+        bool const autoReconnect = requestType == "BOT_AUTO_CONNECT";
         std::string const action =
-            requestType == "BOT_CONNECT"
+            (requestType == "BOT_CONNECT" || autoReconnect)
                 ? "CONNECT"
                 : (requestType == "BOT_DISCONNECT_GROUP"
                     ? "DISCONNECT_GROUP"
@@ -23141,9 +23175,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
-        if (requestType == "BOT_CONNECT")
+        if (action == "CONNECT")
             RunBotLifecycleConnect(
-                player, replyType, lowGuid, fields[2]);
+                player, replyType, lowGuid, fields[2],
+                autoReconnect ? BotLifecycleScope::GroupReconnect : BotLifecycleScope::Standard);
         else if (requestType == "BOT_DISCONNECT_GROUP")
             RunBotLifecycleDisconnectGroup(
                 player, replyType, lowGuid, fields[2]);
