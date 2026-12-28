@@ -80,7 +80,7 @@ Turning off live updates leaves this read access in place.
 | --- | --- |
 | No startup message | Console logs are off in the template. Enable them and check the rebuilt executable. |
 | Bridge unavailable in the UI | Check the addon version and CMake module list, then reconnect. |
-| Quest updates arrive periodically | Enable live updates on the server and run `/reload` on the client. |
+| Quest updates arrive periodically | Check [client and server requirements](docs/INTEGRATIONS.md#questie-335). |
 | No gathering alerts | Check server settings, preferences and [bot requirements](docs/INTEGRATIONS.md). |
 
 For diagnostics, see [logging and configuration](docs/CONFIGURATION.md).

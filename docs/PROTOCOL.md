@@ -39,8 +39,12 @@ GET~QUEST_PROGRESS~Mira~q2~UNWATCH
 
 The first line requests one snapshot. The second subscribes and returns an initial snapshot.
 The third cancels the subscription. Send `WATCH` only with `QUEST_PROGRESS_PUSH_V1`.
-Renew before 180 seconds and retain the latest **WATCH request token** for cancellation.
+Renew before 180 seconds. For `UNWATCH`, keep the token from the **last successful WATCH**.
+Replace it only after receiving the complete initial snapshot for a successful renewal.
 Pushed snapshots use separate server-generated tokens. They do not renew the watch.
+
+For example, if the server accepts `WATCH` with `q2` and rejects a renewal with `q3` due to
+`RATE_LIMIT`, the original subscription keeps its expiry time. Use `q2` to cancel it while it is active.
 
 | Message | Fields after the opcode, in order |
 | --- | --- |
