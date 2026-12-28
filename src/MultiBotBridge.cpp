@@ -1330,6 +1330,7 @@ struct QuestProgressRateState
 };
 
 std::map<std::string, QuestProgressRateState> sQuestProgressRateStates;
+std::map<std::string, QuestProgressRateState> sQuestProgressUnwatchRateStates;
 
 void PruneQuestProgressRateState(
     QuestProgressRateState& state,
@@ -1340,7 +1341,7 @@ void PruneQuestProgressRateState(
         state.Requests.pop_front();
 }
 
-bool ConsumeQuestProgressRateLimit(Player* requester)
+bool ConsumeQuestProgressRateLimit(Player* requester, bool unwatch)
 {
     if (!requester)
         return false;
@@ -1348,29 +1349,31 @@ bool ConsumeQuestProgressRateLimit(Player* requester)
     std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
     std::string const key = requester->GetName();
 
-    auto stateIt = sQuestProgressRateStates.find(key);
+    // A burst of GET/WATCH requests must not block cancellation of existing subscriptions.
+    auto& states = unwatch ? sQuestProgressUnwatchRateStates : sQuestProgressRateStates;
+    auto stateIt = states.find(key);
 
-    if (stateIt == sQuestProgressRateStates.end())
+    if (stateIt == states.end())
     {
-        if (sQuestProgressRateStates.size() >= kQuestProgressMaxRequesterStates)
+        if (states.size() >= kQuestProgressMaxRequesterStates)
         {
-            for (auto it = sQuestProgressRateStates.begin();
-                 it != sQuestProgressRateStates.end();)
+            for (auto it = states.begin();
+                 it != states.end();)
             {
                 PruneQuestProgressRateState(it->second, now);
 
                 if (it->second.Requests.empty())
-                    it = sQuestProgressRateStates.erase(it);
+                    it = states.erase(it);
                 else
                     ++it;
             }
         }
 
-        if (sQuestProgressRateStates.size() >= kQuestProgressMaxRequesterStates)
+        if (states.size() >= kQuestProgressMaxRequesterStates)
             return false;
 
         stateIt =
-            sQuestProgressRateStates.emplace(key, QuestProgressRateState()).first;
+            states.emplace(key, QuestProgressRateState()).first;
     }
 
     QuestProgressRateState& state = stateIt->second;
@@ -22876,7 +22879,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                     return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_MODE");
             }
 
-            if (!ConsumeQuestProgressRateLimit(player))
+            if (!ConsumeQuestProgressRateLimit(player, unwatch))
                 return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
 
             if (watch && !gQuestProgressPushEnabled)
