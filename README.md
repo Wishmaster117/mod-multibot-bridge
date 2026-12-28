@@ -315,6 +315,39 @@ These endpoints keep requester/group/bot authorization, bounded fields and resul
 
 ---
 
+# Quest Progress Subscriptions
+
+Questie-335 requests an initial snapshot through `QUEST_PROGRESS_V1` and refreshes it about every 60 seconds by default.
+**To enable live updates**, set `MultiBotBridge.QuestProgress.Push.Enable = 1` in `MultiBotBridge.conf` and reload
+the server configuration. Connected Questie-335 users can run `/reload` to pick up the new capabilities.
+
+With live updates disabled (the default), the Bridge omits `QUEST_PROGRESS_PUSH_V1` from `CAPS` and rejects
+`WATCH` with `DISABLED`. Disabling live updates cancels active subscriptions. One-time GET requests remain available.
+
+Group members can read the active quest log and objective counts of eligible non-selfbot Playerbots in their group,
+including bots controlled by another account. This grants no bot commands. Outside the group, GET requests require
+the usual bot access checks. For quests requiring payment, the `g` objective reports the bot's copper balance up to
+the amount required.
+
+Supported requests:
+
+- `GET~QUEST_PROGRESS~BotName~token`
+- `GET~QUEST_PROGRESS~BotName~token~WATCH`
+- `GET~QUEST_PROGRESS~BotName~token~UNWATCH`
+
+`WATCH` registers or refreshes a subscription and returns an initial quest progress snapshot. Subsequent updates are sent automatically when the bot's quest state changes.
+
+Each subscription expires 180 seconds after its last `WATCH`. Questie-335 refreshes it every 60 seconds.
+Receiving a progress update does not extend the subscription.
+
+`UNWATCH` cancels only the requesting player's matching subscription.  The token must match the latest WATCH token registered for that bot and requester. Successful cancellation does not return a snapshot.
+
+Subscriptions are also cleaned up automatically when players disconnect, leave the group, or log out.
+
+This functionality integrates with Questie-335 without requiring modifications to the Playerbots core or MultiBot Chatless addon.
+
+---
+
 # Autogear Options
 
 Autogear uses the dedicated capability:
@@ -430,6 +463,8 @@ INVENTORY_BULK_SELL_V1
 INVENTORY_OPEN_V1
 LOOT_RULE_ITEM_V1
 QUEST_ABANDON_V1
+QUEST_PROGRESS_V1
+QUEST_PROGRESS_PUSH_V1
 TALENT_APPLY_V1
 TALENT_SPEC_APPLY_V1
 CRAFT_RECIPE_TARGET_V1
