@@ -16,11 +16,26 @@ so they can update their interfaces without filling chat with automatic commands
 | What you want | What to install on the client |
 | --- | --- |
 | Manage bots, equipment and group orders | [MultiBot Chatless](https://github.com/Wishmaster117/MultiBot-Chatless) |
-| Track bot quest objectives | A Questie-335 build with Bridge support. This works independently of MultiBot Chatless. |
+| Track bot quest objectives | [Questie-335 setup](#questie-335) for WoW 3.3.5a. |
 | Show gathering waypoints | MultiBot Chatless and a compatible TomTom. Text and sound work without TomTom. |
 
 **Players** need a server with the Bridge installed. **Server administrators** can use one
 installation for both client integrations.
+
+## Questie-335
+
+Use [Aldori15's Questie-335](https://github.com/Aldori15/Questie)
+for WoW 3.3.5a (version `10.1.3-335` or later recommended).
+Questie connects directly to the Bridge without requiring MultiBot Chatless.
+
+1. Download the `335` branch and extract the `Questie-335` folder into `Interface/AddOns/`.
+2. Enable Questie from the AddOns menu, log in and group with a Playerbot.
+   Hover over a quest target to see the bot's progress in the tooltip.
+3. For map and minimap icons, open **Questie Options → General** and enable
+   **Show party members' tracked quest objectives**.
+
+Questie checks progress about every 60 seconds by default. Server admins can enable
+[live updates](docs/INTEGRATIONS.md#questie-335).
 
 ## Features
 
