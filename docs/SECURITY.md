@@ -13,12 +13,17 @@ arguments and permissions. There is no endpoint for executing arbitrary Playerbo
 | Read outside the group | A one-time quest request must pass the bot's Playerbots security check. |
 | Subscribe to progress | Requires a shared group, an eligible bot and server push enabled. SelfBots are excluded. |
 | Receive gathering alerts | Requires player opt-in and a grouped bot under that player's direct control. |
+| Automatic group reconnect | Requires current group membership and an allowed same-account or linked character, or a grouped AddClass bot. Guild membership alone never qualifies. |
 | Connect or disconnect | The server checks the control relationship. An offline group slot alone is insufficient. |
 | Raidus removal | Requires a managed Playerbot and normal uninvite rights. The group leader is protected. |
 
 **Visibility is separate from control.** Turning off quest push cancels subscriptions while preserving
 one-time reads. A party member can still read eligible bots' quest objectives. Payment objectives expose
 the copper balance only up to the amount needed for the quest.
+
+Update the addon as well as the Bridge. Older clients may send a manual `BOT_CONNECT` request
+automatically. The server cannot distinguish it from a click. Manual guild access still follows
+the Playerbots configuration.
 
 ## Quest progress limits
 
