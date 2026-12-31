@@ -210,6 +210,14 @@ std::chrono::milliseconds constexpr kTalentSpecApplyRateWindow(2000);
 std::chrono::seconds constexpr kTalentSpecApplyReplayTtl(10);
 std::size_t constexpr kTalentSpecApplyMaxRecentTokens = 32;
 std::size_t constexpr kTalentSpecApplyMaxRequesterStates = 512;
+std::size_t constexpr kTalentSpecMatchRateLimit = 4;
+std::chrono::seconds constexpr kTalentSpecMatchRateWindow(2);
+std::size_t constexpr kTalentSpecMatchMaxRequesterStates = 512;
+uint32 constexpr kTalentSpecVanillaMaxLevel = 60;
+uint32 constexpr kTalentSpecBurningCrusadeMaxLevel = 70;
+uint32 constexpr kTalentSpecVanillaMaxRow = 6;
+uint32 constexpr kTalentSpecBurningCrusadeMaxRow = 8;
+uint32 constexpr kTalentSpecExpansionFinalRowColumn = 1;
 std::size_t constexpr kQuestAbandonRateLimit = 4;
 std::chrono::milliseconds constexpr kQuestAbandonRateWindow(2000);
 std::chrono::seconds constexpr kQuestAbandonReplayTtl(10);
@@ -307,6 +315,7 @@ char const* const kQuestProgressCapability = "QUEST_PROGRESS_V1";
 char const* const kQuestProgressPushCapability = "QUEST_PROGRESS_PUSH_V1";
 char const* const kTalentApplyCapability = "TALENT_APPLY_V1";
 char const* const kTalentSpecApplyCapability = "TALENT_SPEC_APPLY_V1";
+char const* const kTalentSpecMatchCapability = "TALENT_SPEC_MATCH_V1";
 char const* const kGlyphEquipCapability = "GLYPH_EQUIP_V1";
 char const* const kCraftRecipeTargetCapability = "CRAFT_RECIPE_TARGET_V1";
 char const* const kGroupRollCapability = "GROUP_ROLL_V1";
@@ -518,6 +527,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kQuestAbandonTargetCapability,
         kTalentApplyCapability,
         kTalentSpecApplyCapability,
+        kTalentSpecMatchCapability,
         kGlyphEquipCapability,
         kCraftRecipeTargetCapability,
         kGroupRollCapability,
@@ -1412,11 +1422,15 @@ std::atomic<bool> gHasQuestProgressWatches{false};
 LockedQueue<std::pair<ObjectGuid, ObjectGuid>> gQuestProgressRemovals;
 uint32 gQuestProgressPushSequence = 0;
 
+using TalentSpecRanks = std::map<uint32, uint32>;
+
 struct TalentSpecEntryData
 {
     uint32 index = 0;
     std::string name;
     std::string build;
+    bool Evaluated = false;
+    bool ExactMatch = false;
 };
 
 std::string GetRaceName(uint8 raceId)
@@ -2018,9 +2032,12 @@ void SimulateTalentSpecLearn(
 bool BuildLevelAdjustedTalentSpecTabs(
     Player* bot,
     uint32 specIndex,
-    std::array<uint32, 3>& expectedTabs)
+    std::array<uint32, 3>& expectedTabs,
+    TalentSpecRanks* expectedRanks = nullptr)
 {
     expectedTabs = {0, 0, 0};
+    if (expectedRanks)
+        expectedRanks->clear();
 
     if (!bot || specIndex >= MAX_SPECNO)
         return false;
@@ -2083,6 +2100,19 @@ bool BuildLevelAdjustedTalentSpecTabs(
                 return false;
             }
 
+            // Mirror PlayerbotFactory::IsAboveTalentExpansionLimit (private).
+            // Do not call LearnTalent or script hooks while reading a catalogue.
+            if (PLAYERBOT_CONFIG(LimitTalentsExpansion, limitTalentsExpansion) &&
+                ((bot->GetLevel() <= kTalentSpecVanillaMaxLevel &&
+                  (parsedTalent[1] > kTalentSpecVanillaMaxRow ||
+                   (parsedTalent[1] == kTalentSpecVanillaMaxRow && parsedTalent[2] != kTalentSpecExpansionFinalRowColumn))) ||
+                 (bot->GetLevel() <= kTalentSpecBurningCrusadeMaxLevel &&
+                  (parsedTalent[1] > kTalentSpecBurningCrusadeMaxRow ||
+                   (parsedTalent[1] == kTalentSpecBurningCrusadeMaxRow && parsedTalent[2] != kTalentSpecExpansionFinalRowColumn)))))
+            {
+                continue;
+            }
+
             uint32 const positionKey =
                 (parsedTalent[0] << 16) |
                 (parsedTalent[1] << 8) |
@@ -2131,8 +2161,13 @@ bool BuildLevelAdjustedTalentSpecTabs(
         }
     }
 
-    return sawTemplate &&
+    bool const valid = sawTemplate &&
         (expectedTabs[0] + expectedTabs[1] + expectedTabs[2]) > 0;
+    if (valid && expectedRanks)
+        for (auto const& rank : currentRanks)
+            if (rank.second)
+                expectedRanks->emplace(rank.first, rank.second);
+    return valid;
 }
 
 std::string FormatTalentSpecPointSummary(std::array<uint32, 3> const& tabs)
@@ -2143,7 +2178,7 @@ std::string FormatTalentSpecPointSummary(std::array<uint32, 3> const& tabs)
 }
 // MB_TALENT_SPEC_LEVEL_ADJUSTED_VERIFY_V1_END
 
-std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot)
+std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot, TalentSpecRanks const* actualRanks = nullptr)
 {
     std::vector<TalentSpecEntryData> entries;
     if (!bot)
@@ -2166,11 +2201,14 @@ std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot)
 
         std::string const link = GetPremadeSpecLink(classId, specIndex, bot->GetLevel());
         std::array<uint32, 3> levelAdjustedTabs = {0, 0, 0};
+        TalentSpecRanks expectedRanks;
         if (!link.empty() &&
             !BuildTalentLinkPointSummary(link).empty() &&
-            BuildLevelAdjustedTalentSpecTabs(bot, specIndex, levelAdjustedTabs))
+            BuildLevelAdjustedTalentSpecTabs(bot, specIndex, levelAdjustedTabs, actualRanks ? &expectedRanks : nullptr))
         {
             entry.build = FormatTalentSpecPointSummary(levelAdjustedTabs);
+            entry.Evaluated = actualRanks != nullptr;
+            entry.ExactMatch = actualRanks && *actualRanks == expectedRanks;
         }
 
         entries.push_back(entry);
@@ -2218,6 +2256,145 @@ void SendTalentSpecListPackets(Player* requester, ChatMsg replyType, std::string
 
     SendAddonPacket(requester, replyType, "TALENT_SPEC_END", headerPayload);
 }
+
+// MB_TALENT_SPEC_MATCH_V1_BEGIN
+// World-thread catalogue request; do not retain Player pointers or poll bots.
+bool ConsumeTalentSpecMatchRateLimit(Player* requester)
+{
+    if (!requester)
+        return false;
+    using Clock = std::chrono::steady_clock;
+    static std::mutex requestsMutex;
+    static std::map<uint32, std::deque<Clock::time_point>> requestsByPlayer;
+    std::lock_guard<std::mutex> const lock(requestsMutex);
+    auto const now = Clock::now();
+    uint32 const key = requester->GetGUID().GetCounter();
+    auto prune = [now](std::deque<Clock::time_point>& requests)
+    {
+        while (!requests.empty() && now - requests.front() >= kTalentSpecMatchRateWindow)
+            requests.pop_front();
+    };
+    auto it = requestsByPlayer.find(key);
+    if (it == requestsByPlayer.end())
+    {
+        if (requestsByPlayer.size() >= kTalentSpecMatchMaxRequesterStates)
+        {
+            for (auto old = requestsByPlayer.begin(); old != requestsByPlayer.end();)
+            {
+                prune(old->second);
+                if (old->second.empty())
+                    old = requestsByPlayer.erase(old);
+                else
+                    ++old;
+            }
+        }
+        if (requestsByPlayer.size() >= kTalentSpecMatchMaxRequesterStates)
+            return false;
+        it = requestsByPlayer.emplace(key, std::deque<Clock::time_point>{}).first;
+    }
+    prune(it->second);
+    if (it->second.size() >= kTalentSpecMatchRateLimit)
+        return false;
+    it->second.push_back(now);
+    return true;
+}
+
+bool ReadActiveTalentSpecRanks(Player* bot, TalentSpecRanks& ranks)
+{
+    ranks.clear();
+    if (!bot || bot->GetActiveSpec() >= bot->GetSpecsCount() || bot->GetActiveSpec() > 1)
+        return false;
+    uint8 const mask = bot->GetActiveSpecMask();
+    for (auto const& entry : bot->GetTalentMap())
+    {
+        PlayerTalent const* const talent = entry.second;
+        if (!talent)
+            return false;
+        if (talent->State == PLAYERSPELL_REMOVED || !(talent->specMask & mask))
+            continue;
+
+        TalentSpellPos const* const position = GetTalentSpellPos(entry.first);
+        if (!position || position->talent_id != talent->talentID || position->rank >= MAX_TALENT_RANK)
+            return false;
+        TalentEntry const* const info = sTalentStore.LookupEntry(talent->talentID);
+        TalentTabEntry const* const tab = info ? sTalentTabStore.LookupEntry(info->TalentTab) : nullptr;
+        if (!tab || tab->tabpage >= 3 || !(tab->ClassMask & bot->getClassMask()) ||
+            info->RankID[position->rank] != entry.first)
+        {
+            return false;
+        }
+        // Exactly one active rank per talent. Reject inconsistent snapshots.
+        if (!ranks.emplace(talent->talentID, static_cast<uint32>(position->rank) + 1).second)
+            return false;
+    }
+    return true;
+}
+
+void SendTalentSpecMatchPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& token)
+{
+    Player* const bot = FindLocalVisibleEquipmentBot(requester, botName);
+    if (!requester || !requester->GetSession() || !bot || !bot->GetSession() || !bot->IsInWorld() ||
+        bot->GetMap() != requester->GetMap() || bot->IsBeingTeleported() || requester->IsBeingTeleported())
+    {
+        SendProtocolError(requester, replyType, "GET", "TALENT_SPEC_LIST_V2", token, "BOT_UNAVAILABLE");
+        return;
+    }
+    PlayerbotAI* const ai = GetBotAI(bot);
+    if (!ai || !ai->GetSecurity() || !ai->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
+    {
+        SendProtocolError(requester, replyType, "GET", "TALENT_SPEC_LIST_V2", token, "FORBIDDEN");
+        return;
+    }
+    uint32 const slot = static_cast<uint32>(bot->GetActiveSpec()) + 1;
+    if (slot < 1 || slot > 2 || slot > bot->GetSpecsCount())
+    {
+        SendProtocolError(requester, replyType, "GET", "TALENT_SPEC_LIST_V2", token, "BAD_SLOT");
+        return;
+    }
+
+    TalentSpecRanks actualRanks;
+    bool const readable = ReadActiveTalentSpecRanks(bot, actualRanks);
+    auto const specs = BuildTalentSpecEntries(bot, readable ? &actualRanks : nullptr);
+    auto const points = BuildTalentTabPoints(bot);
+    std::string const header = UrlEncodeField(bot->GetName()) + std::string(1, kFieldSeparator) + token;
+    std::vector<std::pair<std::string, std::string>> packets;
+    packets.emplace_back("TALENT_SPEC_BEGIN", header);
+    std::ostringstream current;
+    current << header << kFieldSeparator << slot << kFieldSeparator << points[0]
+        << kFieldSeparator << points[1] << kFieldSeparator << points[2];
+    packets.emplace_back("TALENT_SPEC_CURRENT", current.str());
+    uint32 catalogueMask = 0, evaluatedMask = 0, matchMask = 0;
+    for (auto const& spec : specs)
+    {
+        if (spec.index > 30)
+            continue;
+        uint32 const bit = uint32(1) << spec.index;
+        catalogueMask |= bit;
+        if (spec.Evaluated)
+            evaluatedMask |= bit;
+        if (spec.ExactMatch)
+            matchMask |= bit;
+        std::ostringstream item;
+        item << header << kFieldSeparator << spec.index << kFieldSeparator << UrlEncodeField(spec.name)
+            << kFieldSeparator << spec.build;
+        packets.emplace_back("TALENT_SPEC_ITEM", item.str());
+    }
+    std::ostringstream match;
+    match << header << kFieldSeparator << slot << kFieldSeparator << catalogueMask
+        << kFieldSeparator << evaluatedMask << kFieldSeparator << matchMask;
+    packets.emplace_back("TALENT_SPEC_MATCH", match.str());
+    packets.emplace_back("TALENT_SPEC_END", header);
+    for (auto const& packet : packets)
+        if (!IsAddonPacketWithinBudget(packet.first, packet.second))
+        {
+            SendProtocolError(requester, replyType, "GET", "TALENT_SPEC_LIST_V2", token, "SNAPSHOT_TOO_LONG");
+            return;
+        }
+    for (auto const& packet : packets)
+        if (!SendStateAddonPacket(requester, replyType, packet.first, packet.second))
+            return;
+}
+// MB_TALENT_SPEC_MATCH_V1_END
 
 uint32 FindGlyphItemId(uint32 glyphId, uint32 spellId)
 {
@@ -22835,6 +23012,21 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                 return SendProtocolError(player, replyType, normalized, requestType, fields[3], "RATE_LIMIT");
 
             SendFormationPackets(player, replyType, fields[1], fields[2], fields[3]);
+            return true;
+        }
+
+        if (requestType == "TALENT_SPEC_LIST_V2")
+        {
+            std::string const token = GetSafeErrorToken(fields, 2);
+            if (fields.size() != 3)
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+            if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_BOT_NAME");
+            if (!IsValidRequestToken(fields[2]))
+                return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+            if (!ConsumeTalentSpecMatchRateLimit(player))
+                return SendProtocolError(player, replyType, normalized, requestType, fields[2], "RATE_LIMIT");
+            SendTalentSpecMatchPackets(player, replyType, fields[1], fields[2]);
             return true;
         }
 
