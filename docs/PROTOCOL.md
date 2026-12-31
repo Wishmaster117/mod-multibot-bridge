@@ -197,6 +197,21 @@ Use the negotiated set for the current session.
 
 - `TALENT_APPLY_V1`
 - `TALENT_SPEC_APPLY_V1`
+- `TALENT_SPEC_MATCH_V1` — optional exact rank comparison for local visible bots.
+
+A capable client may request `GET~TALENT_SPEC_LIST_V2~<bot>~<token>`.
+The existing BEGIN, CURRENT, ITEM and END frames retain their field layouts.
+Before END, the server sends
+`TALENT_SPEC_MATCH~<bot>~<token>~<slot>~<catalogueMask>~<evaluatedMask>~<matchMask>`.
+Masks are unsigned decimal numbers (bits 0–30 represent profile indices).
+A bit in evaluatedMask means that the template and active rank snapshot were
+comparable; a bit in matchMask is a full TalentID/rank match. Multiple bits are
+legitimate equivalent talent layouts, not proof of profile provenance or glyph identity.
+A missing or inconsistent match frame must not be interpreted as no match.
+A zero match mask with complete nonempty evaluated catalogue means no premade
+talent layout matches. With unavailable templates the result is indeterminate.
+V2 is rate-limited, read-only and requires a local visible bot; no automatic
+fallback to V1 after a V2 denial. The legacy list and apply wire formats remain unchanged.
 - `GLYPH_EQUIP_V1`
 - `HUNTER_PET_CONTROL_V1`
 - `HUNTER_PET_MANAGE_V1`
