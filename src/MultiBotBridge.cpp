@@ -210,6 +210,14 @@ std::chrono::milliseconds constexpr kTalentSpecApplyRateWindow(2000);
 std::chrono::seconds constexpr kTalentSpecApplyReplayTtl(10);
 std::size_t constexpr kTalentSpecApplyMaxRecentTokens = 32;
 std::size_t constexpr kTalentSpecApplyMaxRequesterStates = 512;
+std::size_t constexpr kTalentSpecMatchRateLimit = 4;
+std::chrono::seconds constexpr kTalentSpecMatchRateWindow(2);
+std::size_t constexpr kTalentSpecMatchMaxRequesterStates = 512;
+uint32 constexpr kTalentSpecVanillaMaxLevel = 60;
+uint32 constexpr kTalentSpecBurningCrusadeMaxLevel = 70;
+uint32 constexpr kTalentSpecVanillaMaxRow = 6;
+uint32 constexpr kTalentSpecBurningCrusadeMaxRow = 8;
+uint32 constexpr kTalentSpecExpansionFinalRowColumn = 1;
 std::size_t constexpr kQuestAbandonRateLimit = 4;
 std::chrono::milliseconds constexpr kQuestAbandonRateWindow(2000);
 std::chrono::seconds constexpr kQuestAbandonReplayTtl(10);
@@ -1421,8 +1429,8 @@ struct TalentSpecEntryData
     uint32 index = 0;
     std::string name;
     std::string build;
-    bool evaluated = false;
-    bool exactMatch = false;
+    bool Evaluated = false;
+    bool ExactMatch = false;
 };
 
 std::string GetRaceName(uint8 raceId)
@@ -2095,8 +2103,12 @@ bool BuildLevelAdjustedTalentSpecTabs(
             // Mirror PlayerbotFactory::IsAboveTalentExpansionLimit (private).
             // Do not call LearnTalent or script hooks while reading a catalogue.
             if (PLAYERBOT_CONFIG(LimitTalentsExpansion, limitTalentsExpansion) &&
-                ((bot->GetLevel() <= 60 && (parsedTalent[1] > 6 || (parsedTalent[1] == 6 && parsedTalent[2] != 1))) ||
-                 (bot->GetLevel() <= 70 && (parsedTalent[1] > 8 || (parsedTalent[1] == 8 && parsedTalent[2] != 1)))))
+                ((bot->GetLevel() <= kTalentSpecVanillaMaxLevel &&
+                  (parsedTalent[1] > kTalentSpecVanillaMaxRow ||
+                   (parsedTalent[1] == kTalentSpecVanillaMaxRow && parsedTalent[2] != kTalentSpecExpansionFinalRowColumn))) ||
+                 (bot->GetLevel() <= kTalentSpecBurningCrusadeMaxLevel &&
+                  (parsedTalent[1] > kTalentSpecBurningCrusadeMaxRow ||
+                   (parsedTalent[1] == kTalentSpecBurningCrusadeMaxRow && parsedTalent[2] != kTalentSpecExpansionFinalRowColumn)))))
             {
                 continue;
             }
@@ -2195,8 +2207,8 @@ std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot, TalentSpecR
             BuildLevelAdjustedTalentSpecTabs(bot, specIndex, levelAdjustedTabs, actualRanks ? &expectedRanks : nullptr))
         {
             entry.build = FormatTalentSpecPointSummary(levelAdjustedTabs);
-            entry.evaluated = actualRanks != nullptr;
-            entry.exactMatch = actualRanks && *actualRanks == expectedRanks;
+            entry.Evaluated = actualRanks != nullptr;
+            entry.ExactMatch = actualRanks && *actualRanks == expectedRanks;
         }
 
         entries.push_back(entry);
@@ -2259,13 +2271,13 @@ bool ConsumeTalentSpecMatchRateLimit(Player* requester)
     uint32 const key = requester->GetGUID().GetCounter();
     auto prune = [now](std::deque<Clock::time_point>& requests)
     {
-        while (!requests.empty() && now - requests.front() >= std::chrono::seconds(2))
+        while (!requests.empty() && now - requests.front() >= kTalentSpecMatchRateWindow)
             requests.pop_front();
     };
     auto it = requestsByPlayer.find(key);
     if (it == requestsByPlayer.end())
     {
-        if (requestsByPlayer.size() >= 512)
+        if (requestsByPlayer.size() >= kTalentSpecMatchMaxRequesterStates)
         {
             for (auto old = requestsByPlayer.begin(); old != requestsByPlayer.end();)
             {
@@ -2276,12 +2288,12 @@ bool ConsumeTalentSpecMatchRateLimit(Player* requester)
                     ++old;
             }
         }
-        if (requestsByPlayer.size() >= 512)
+        if (requestsByPlayer.size() >= kTalentSpecMatchMaxRequesterStates)
             return false;
         it = requestsByPlayer.emplace(key, std::deque<Clock::time_point>{}).first;
     }
     prune(it->second);
-    if (it->second.size() >= 4)
+    if (it->second.size() >= kTalentSpecMatchRateLimit)
         return false;
     it->second.push_back(now);
     return true;
@@ -2358,9 +2370,9 @@ void SendTalentSpecMatchPackets(Player* requester, ChatMsg replyType, std::strin
             continue;
         uint32 const bit = uint32(1) << spec.index;
         catalogueMask |= bit;
-        if (spec.evaluated)
+        if (spec.Evaluated)
             evaluatedMask |= bit;
-        if (spec.exactMatch)
+        if (spec.ExactMatch)
             matchMask |= bit;
         std::ostringstream item;
         item << header << kFieldSeparator << spec.index << kFieldSeparator << UrlEncodeField(spec.name)
